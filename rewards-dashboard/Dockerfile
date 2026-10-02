@@ -7,14 +7,18 @@ ENV NODE_ENV=production
 # Mount a volume at /data or it's lost when the container is replaced.
 ENV DATA_DIR=/data
 
-ARG APP_VERSION=Development
+# Preserve the version.js bundled with source archives unless the build
+# explicitly supplies a version (the release workflow passes its Git tag).
+ARG APP_VERSION
 
 COPY package.json ./
 COPY server.js ./
 COPY lib ./lib
 COPY public ./public
 
-RUN printf 'window.APP_VERSION = "%s";\n' "$APP_VERSION" > ./public/version.js
+RUN if [ -n "$APP_VERSION" ]; then \
+      printf 'window.APP_VERSION = "%s";\n' "$APP_VERSION" > ./public/version.js; \
+    fi
 
 RUN mkdir -p /data
 
