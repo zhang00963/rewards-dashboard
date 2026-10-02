@@ -1733,8 +1733,10 @@ tbody tr:hover {
   gap: 0.3rem;
   font-size: 0.78rem;
   color: var(--text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
+  white-space: normal;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .hero-acc-sub {
@@ -1768,7 +1770,16 @@ tbody tr:hover {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
-  min-width: max-content;
+  min-width: 0;
+  max-width: 9rem;
+}
+
+.hero-acc-actions .link-btn {
+  min-width: 0;
+  width: 100%;
+  line-height: 1.2;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 
@@ -2711,6 +2722,8 @@ tbody tr:hover {
   .hero-acc-actions {
       flex-direction: row;
       flex-wrap: wrap;
+      width: 100%;
+      max-width: none;
     }
   .hero-acc-actions .link-btn {
       flex: 1 1 5rem;
