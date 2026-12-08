@@ -20,7 +20,9 @@ services:
     env_file:
       - .env
     environment:
-      CONTROL_API_URL: http://microsoft-rewards-script:3010
+      # Control API 连接信息只在首次导入时生效，之后请在界面的
+      # “连接”页里管理；这里保留初始值即可。
+      CONTROL_API_URL: "http://microsoft-rewards-script:3010"
       CONTROL_API_TOKEN: "${API_TOKEN}"
       DASHBOARD_USERNAME: "${DASHBOARD_USERNAME:-}"
       DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:-}"
@@ -30,6 +32,7 @@ services:
       POLL_MS: "${POLL_MS:-5000}"
       LOG_REPLAY: "${LOG_REPLAY:-300}"
       DATA_DIR: /data
+    # 注意：./data/dashboard.sqlite 以明文保存连接令牌，请保护好 ./data 与备份目录。
     volumes:
       - ./data:/data
     networks:

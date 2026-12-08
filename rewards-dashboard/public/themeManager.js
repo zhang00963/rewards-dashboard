@@ -16,6 +16,7 @@ const TOKEN_TO_CSS_VAR = {
   focus: "--focus",
   positive: "--positive",
   negative: "--negative",
+  warning: "--warning",
   energyLowBg: "--energy-low-bg",
   energyLowAccent: "--energy-low-accent",
   energyLowText: "--energy-low-text",

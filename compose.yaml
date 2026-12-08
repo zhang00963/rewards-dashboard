@@ -1,6 +1,7 @@
 services:
   rewards-dashboard:
-    #image: ghcr.io/mgrimace/rewards-dashboard:latest
+    # Upstream image: ghcr.io/mgrimace/rewards-dashboard:latest
+    # This fork builds the China-localized dashboard from ./rewards-dashboard.
     build:
       context: ./rewards-dashboard
       # Version stamped into the image footer. Left unset, the Dockerfile falls
@@ -16,7 +17,7 @@ services:
     ports:
       - "${PORT:-8890}:${PORT:-8890}"
     environment:
-      # URL of the bot's Control API (scripts/api/server.js).
+      # Initial Control API URL (imported once; later edit via Connections).
       #  - If the Control API runs as a container on a shared Docker
       #    network, use its service/container name, e.g.
       #    http://microsoft-rewards-script:3010
@@ -25,7 +26,7 @@ services:
       #    hostname on Linux Docker; Docker Desktop provides it natively.
       CONTROL_API_URL: "${CONTROL_API_URL:-http://host.docker.internal:3010}"
 
-      # Shared secret — must match the Control API's API_TOKEN. Sourced
+      # Initial shared secret — must match the Control API's API_TOKEN. Sourced
       # from your shell / a .env file beside this compose.yaml. Leave it
       # unset only if the API runs without a token.
       CONTROL_API_TOKEN: "${CONTROL_API_TOKEN:-}"
@@ -43,8 +44,10 @@ services:
       LOG_REPLAY: "${LOG_REPLAY:-300}"
       DATA_DIR: /data
 
-    # The dashboard stores point history, runs, activity and its own
-    # schedule, all in ./data/dashboard.sqlite. The bot's Control API is
+    # The dashboard stores connection tokens (unencrypted), point history, runs, activity and its own
+    # schedule, all in ./data/dashboard.sqlite. Keep ./data and backups
+    # private and writable by the container; database files are set to 0600.
+    # The bot's Control API is
     # otherwise stateless; the one exception is config/schedule.json on the
     # bot side, written only if you enable API_ALLOW_SCHEDULE_WRITE there and
     # use the "Bot container" scheduler from this dashboard's Schedule tab.

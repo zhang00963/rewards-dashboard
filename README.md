@@ -24,6 +24,22 @@
 - **更多中文事件支持**：兼容账户等待、账户跳过、账户错误、流程失败、连续记录保护、集群 Worker 退出和登录批准提示。
 - **失败分支标签兼容**：`4.3.6` 在存在失败活动时会改写 `ACCOUNT-END`、`RUN-END` 的标签文字（`账户存在失败活动`、`账户处理结束，存在失败活动`）。解析改为按字段结构匹配，标签文案变化不再影响积分历史、时间线、热力图和运行记录。
 - **PWA 缓存更新**：语言资源已加入离线缓存，缓存版本升级后可正确加载多语言界面。
+- **同步上游 v2.3.0**：合并了上游控制台的多服务器、活动明细、运行状态识别等新能力，见下节。
+
+### 上游 v2.3.0 同步内容
+
+本次合并了上游 [mgrimace/rewards-dashboard](https://github.com/mgrimace/rewards-dashboard) `v2.3.0` 的功能，并与本分支的中文日志兼容、多语言界面合并使用：
+
+- **多服务器（“连接”页面）**：可同时接入多台机器人的 Control API。每台服务器有独立的账户、历史、计划任务和运行控制，支持添加、编辑、测试、启用、停用、拖动排序和移除；移除服务器只清除连接信息，控制台内的历史数据仍然保留。
+- **控制条切换服务器**：顶部控制条可选择运行控制、计划任务、配置和诊断的目标服务器；“概览”和“账户”会合并所有已启用的服务器。
+- **活动状态明细**：“账户”页面新增活动抽屉，按奖励日显示逐项活动状态、积分明细、打卡进度和连续记录看板。该页面依赖机器人的 v5 结构化日志，见“日志兼容范围”。
+- **运行状态识别更准确**：区分 `sleeping`（等待下次运行）、`interrupted`、`stopped`、`success` 等结果，并能识别任务被跳过或提前结束，页面上的进度、持续时间和上次结果同步更新。
+- **积分目标**：在“配置”页面设置每日积分目标，达到目标时提示；清空目标即关闭提醒。
+- **邮箱显示开关**：页脚可隐藏或显示邮箱地址，隐藏时账户显示为 `ACCOUNT_n`，便于截图和分享。
+- **主题扩展**：新增 ashen 主题和主题预览（下拉框中直接显示配色预览），主题令牌补充了 `warning` 语义色；本分支的四个自研主题已补齐该令牌。
+- **数据库维护**：升级到多服务器结构前会自动备份为 `dashboard-before-multiserver-*.sqlite`；“连接”页面可把单台服务器导出为 `dashboard-single-server-*.sqlite`。
+- **配置页面扩展**：支持机器人 v5 新增的配置项，仍采用“只提交差异字段”的安全保存方式。
+- **版本号规则调整**：本分支版本号改为「上游三段版本号 + 第四段修订号」，例如上游 `2.3.0` 对应本分支 `2.3.0.1`；后续修复只递增第四段。Git 标签使用 `vX.Y.Z.N`（如 `v2.3.0.1`），不再使用之前独立的 `1.x` 序号。
 
 ### 日志兼容范围
 
@@ -48,6 +64,12 @@
 > [!IMPORTANT]
 > 日志兼容更新对更新后收到的日志生效。修复前已经被跳过的历史日志不会自动重新解析；只有仍在 Control API 重放缓冲区内、且尚未被控制台标记为已处理的日志才可能重新进入解析流程。
 
+> [!NOTE]
+> “活动状态”明细依赖 v5 的 `ACTIVITY-RESULT`、`PUNCHCARD-BROWSER` 以及 `ACCOUNT-END` 末尾的活动计数（`8 completed, 6 incomplete, ...`）。中国本土化项目 `4.3.6` 目前不输出这些字段，因此中文日志下“账户”页面会显示“首次完整 v5 运行后显示活动明细”的占位提示；积分历史、时间线、热力图和运行记录不受影响。
+
+> [!NOTE]
+> `4.3.6` 的 `RUN-SKIP`（按 `humanize.skipWhenCompletedToday` 跳过本次运行）和 `CLUSTER-PRIMARY` 目前只作为普通日志显示，不参与统计；被跳过的一次运行会在约 5 分钟后因无活动而过期关闭。
+
 ## 截图
 
 | 桌面端 | 移动端 |
@@ -63,11 +85,14 @@
 - **持久化历史**：解析后的事件写入本地 SQLite 数据库，控制台或机器人重启后仍保留数据。
 - **实时运行状态**：显示当前任务进度、已处理账户、获得积分和下一个账户等待时间。
 - **运行控制**：支持开始、停止、重启、强制停止以及关闭 Control API。
+- **多服务器**：在“连接”页面管理多台机器人的 Control API，并按服务器查看历史与运行控制。
+- **活动状态明细**：按奖励日查看逐项活动状态、积分明细、打卡进度和连续记录看板（需要 v5 日志）。
+- **积分目标与邮箱显示开关**：可设置每日积分目标提醒，并可一键隐藏邮箱地址。
 - **计划任务**：支持控制台本地调度器和机器人容器调度器，并可排除指定账户。
 - **配置管理**：可视化修改常用配置，也可通过原始 JSON 编辑器提交差异配置。
 - **实时日志**：通过 SSE 显示日志，支持级别筛选、搜索、暂停、自动滚动、下载和清空。
 - **诊断工具**：查看错误文本、截图、HTML 页面转储，并可清除账户登录会话。
-- **主题支持**：保留 Nord、Dracula、Catppuccin、Gruvbox、Tokyo Night 等主题。
+- **主题支持**：保留上游全部主题（Nord、Dracula、Catppuccin、Gruvbox、Tokyo Night、ashen 等），并新增 `Rewards Nexus`、`Bing Nebula`、`Search Pulse`、`Streak Forge` 四个自研主题；主题下拉框带配色预览。
 - **响应式布局**：针对移动设备提供简化布局。
 - **多语言界面**：支持英语、简体中文、西班牙语、法语、德语、巴西葡萄牙语、俄语、日语和韩语即时切换，并根据浏览器语言自动选择。
 
@@ -110,7 +135,10 @@
 
    `CONTROL_API_URL` 取决于连接方式：暴露宿主机端口时使用 `http://host.docker.internal:3010`，通过外部网络连接时使用 `http://microsoft-rewards-script:3010`。
 
-   如果将本项目的 `rewards-dashboard` 服务合并到 Microsoft Rewards Script 的 `compose.yaml`，组合配置将以机器人项目目录为根，并直接使用机器人的 `.env`。此时无需再为 Dashboard 创建单独的 `.env`，在 Dashboard 服务中将令牌映射为 `CONTROL_API_TOKEN: "${API_TOKEN}"` 即可。
+   > [!TIP]
+> `.env` 中的连接信息只会在首次启动时作为“默认服务器”导入一次，之后新增或修改服务器请在“连接”页面完成。
+
+如果将本项目的 `rewards-dashboard` 服务合并到 Microsoft Rewards Script 的 `compose.yaml`，组合配置将以机器人项目目录为根，并直接使用机器人的 `.env`。此时无需再为 Dashboard 创建单独的 `.env`，在 Dashboard 服务中将令牌映射为 `CONTROL_API_TOKEN: "${API_TOKEN}"` 即可。
 
 > [!IMPORTANT]
 > 合并 `compose.yaml` 前，还必须将本项目内层的 `rewards-dashboard` 目录完整复制到 Microsoft Rewards Script 项目根目录，否则 `build.context: ./rewards-dashboard` 无法找到 Dashboard 的 `Dockerfile` 和源代码。
@@ -140,7 +168,7 @@ Microsoft-Rewards-Script/
    页脚版本按以下顺序确定：
 
    1. 构建参数 `APP_VERSION`（发布工作流传入 Git 标签）；
-   2. 源码中已写入的版本（发布工作流生成的 `rewards-dashboard-vX.Y.Z.zip` 已把标签写进该文件）；
+   2. 源码中已写入的版本（发布工作流生成的 `rewards-dashboard-vX.Y.Z.N.zip` 已把标签写进该文件）；
    3. `rewards-dashboard/package.json` 的 `version` 字段。
 
    所以 `docker compose build` 和 `docker compose up -d --build` 不需要额外参数，
@@ -148,12 +176,12 @@ Microsoft-Rewards-Script/
    `APP_VERSION`，或直接传构建参数：
 
    ```bash
-   docker compose build --build-arg APP_VERSION=v1.2.8-test rewards-dashboard
+   docker compose build --build-arg APP_VERSION=v2.3.0.1-test rewards-dashboard
    ```
 
    仓库里的 `public/version.js` 保存的是 `Development` 占位值，只用于 `node server.js`
    直接运行源码的场景。GitHub Release 页面自动生成的 `Source code (zip)` 保留该占位值，
-   用它构建会回落到 `package.json` 的版本；部署请优先下载 `rewards-dashboard-vX.Y.Z.zip`，
+   用它构建会回落到 `package.json` 的版本；部署请优先下载 `rewards-dashboard-vX.Y.Z.N.zip`，
    它构建出的镜像保留标签版本。
 
    Release 说明由发布工作流根据当前 Git 标签与上一个标签之间的提交自动生成，直接提交到
@@ -280,15 +308,25 @@ DASHBOARD_PASSWORD=密码
 
 ## 页面说明
 
+### 连接
+
+管理控制台连接的机器人 Control API：添加、编辑、测试、启用、停用、拖动排序和移除服务器。令牌保存在控制台数据库中且不会再显示，修改地址时需要重新填写令牌。每台服务器都有独立的账户、历史、计划任务和运行控制。
+
+`CONTROL_API_URL` 和 `CONTROL_API_TOKEN` 只在首次启动时作为默认连接导入，之后的改动请在该页面完成。
+
 ### 概览
 
-显示账户数量、总积分、上次运行收益、异常账户和下次计划运行等统计卡片。任务运行期间还会显示实时进度、已完成/运行中/等待中的账户数量，以及每个账户的积分时间线或热力图。
+显示账户数量、总积分、上次运行收益、异常账户和下次计划运行等统计卡片。任务运行期间还会显示实时进度、已完成/运行中/等待中的账户数量，以及每个账户的积分时间线或热力图。多台服务器已启用时，统计卡片会合并各服务器的数据。
 
 ### 账户
 
 将机器人 `.env` 中配置的账户与日志中实际观察到的数据合并展示，包括当前余额、当天收益、运行状态、连续签到、连续记录保护、地区、语言、TOTP 与恢复邮箱是否已配置、代理地址及认证状态，以及历史运行数据。还支持单账户运行、批量运行和删除控制台中的账户历史。
 
 账户凭据仍由机器人的 `.env` 管理，本页面不会编辑密码、TOTP 密钥、恢复邮箱或代理凭据。
+
+每个账户可以展开“活动状态”抽屉，按奖励日查看逐项活动状态、积分明细（PC / 移动端 / 应用）、打卡进度和连续记录看板。机器人 v4 只提供按来源的积分拆分，v5 才有逐项活动状态；缺少数据时页面会说明原因（例如账户因机器人评分过高而未运行、最近一次运行被跳过或提前结束）。中文日志目前不提供这些活动字段，因此该抽屉只显示占位说明。
+
+勾选“包含已移除和已停用的服务器”可以浏览这些服务器保留的历史账户数据；移除连接只会清除地址和令牌。
 
 ### 日志
 
@@ -299,6 +337,8 @@ DASHBOARD_PASSWORD=密码
 显示最近 `14 / 30 / 90` 天的每日积分图表、机器人运行历史和进程退出记录。即使进程崩溃而没有输出 `RUN-END`，Control API 的退出状态仍可用于结束运行记录，避免任务永久显示为“运行中”。
 
 时间线、热力图和每日积分图表的数据主要来自成功解析的 `ACCOUNT-END` 事件。
+
+运行记录表格支持“加载更早的运行”和“显示全部已记录运行”，并按服务器筛选；进程退出列表来自当前已启用的 Control API。
 
 ### 计划任务
 
@@ -321,9 +361,9 @@ DASHBOARD_PASSWORD=密码
 
 ## 工作原理
 
-### 单一 SSE 连接
+### 每台服务器一条 SSE 连接
 
-控制台服务器只维持一条到 Control API 的事件流，再通过 `lib/eventHub.js` 广播给所有浏览器标签页。它支持 `Last-Event-ID` 恢复和断线重连退避，即使同时打开十个页面，机器人侧仍只需一条连接。
+控制台为每个已启用的 Control API 维护独立的事件流（`lib/multiEventHub.js`、`lib/eventHub.js`），各自有 `Last-Event-ID` 游标和断线重连退避，再合并成一条浏览器事件流广播给所有标签页，并标明事件来源服务器。即使同时打开十个页面，每台机器人侧仍只需一条连接。
 
 ### 两条数据路径
 
@@ -373,8 +413,8 @@ DASHBOARD_PASSWORD=密码
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `CONTROL_API_URL` | `http://microsoft-rewards-script:3010` | Control API 地址。 |
-| `CONTROL_API_TOKEN` | 空 | 发送给 Control API 的 Bearer Token，必须与机器人的 `API_TOKEN` 相同。 |
+| `CONTROL_API_URL` | 空 | 首次启动时导入的默认 Control API 地址；之后在“连接”页面管理。旧数据库的回落值为 `http://microsoft-rewards-script:3010`。 |
+| `CONTROL_API_TOKEN` | 空 | 默认连接的 Bearer Token，必须与该机器人的 `API_TOKEN` 相同；迁移后以数据库中的连接令牌为准。 |
 | `DASHBOARD_USERNAME` | 空 | 可选的控制台 Basic Auth 用户名。 |
 | `DASHBOARD_PASSWORD` | 空 | 可选的控制台 Basic Auth 密码；用户名和密码必须同时设置。 |
 | `PORT` | `8890` | 控制台 HTTP 监听端口。 |
@@ -390,6 +430,9 @@ DASHBOARD_PASSWORD=密码
 - 浏览器界面可能显示完整邮箱地址，但不会从 Control API 接收密码、恢复邮箱内容、TOTP 密钥或代理密码。
 - 日志和诊断内容可能包含邮箱、错误信息或页面截图，请妥善保护控制台访问权限和数据目录。
 - 删除账户历史只会删除控制台数据库中的状态、历史和活动，不会修改机器人 `.env` 中的账户配置。
+- 连接令牌以明文保存在 SQLite 中，请同时保护好 `.env`、Docker 主机和数据备份；控制台对外可访问时建议启用 `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD`。
+- 需要分享界面截图时，可以使用页脚的邮箱显示开关临时隐藏邮箱地址。
+- 多服务器迁移前的备份（`dashboard-before-multiserver-*.sqlite`）和单服务器导出（`dashboard-single-server-*.sqlite`）同样包含历史数据，请按敏感文件对待。
 
 ## 升级说明
 
@@ -401,6 +444,18 @@ DASHBOARD_PASSWORD=密码
 4. 在“账户”和“运行记录”页面确认新任务已产生积分历史。
 
 如果修复前的中文日志已经被控制台读取，它们可能已作为普通日志跳过，不会自动补写到历史数据库。建议保留现有数据库，并从下一次运行开始积累数据；只有在明确接受丢失旧控制台历史时，才考虑重新创建数据库。
+
+### 升级到多服务器版本
+
+本次同步的上游版本把控制台改为多服务器结构，启动时会自动迁移数据库：
+
+1. 停止旧的容器，再执行 `docker compose up -d --build`。旧版 `CONTROL_API_URL` / `CONTROL_API_TOKEN` 会被导入为“默认服务器”。
+2. 迁移前会在数据目录生成 `dashboard-before-multiserver-*.sqlite` 备份。自定义表结构可能需要手动迁移。
+3. 需要回退时：停止控制台，把当前 `dashboard.sqlite` 及其 `-wal`、`-shm` 文件移出，将备份或单服务器导出重命名为 `dashboard.sqlite`，并在 `.env` 中配置该服务器。自动运行的计划会被保留。
+4. 也可以用 `scripts/clean-historical-credentials.js` 清理历史凭据残留。
+
+> [!WARNING]
+> 备份和导出文件都包含历史数据与明文连接令牌，请同样按敏感文件保护。
 
 ## 故障排查
 
@@ -443,6 +498,14 @@ DASHBOARD_PASSWORD=密码
 5. 更新后是否至少完整运行过一次机器人任务；
 6. `DATA_DIR` 是否可写，且 `dashboard.sqlite` 是否被正确持久化。
 
+### “活动状态”抽屉没有数据
+
+活动明细需要机器人 v5 的 `ACTIVITY-RESULT`、`PUNCHCARD-BROWSER` 和活动计数字段。中国本土化项目 `4.3.6` 不输出这些字段，因此该抽屉只会显示占位说明；积分历史与图表仍会正常记录。若使用 v5 英文日志，请先完整运行一次任务，再刷新页面。
+
+### 运行控制按钮无响应
+
+顶部控制条作用于当前选中的目标服务器。当存在多台服务器时，请先在控制条中选择服务器，或在“连接”页面启用对应服务器。
+
 ### 多语言界面没有生效
 
 - 使用页面右上角的语言选择器重新选择所需语言；
@@ -453,7 +516,7 @@ DASHBOARD_PASSWORD=密码
 
 ## 项目结构
 
-```text
+```
 rewards-dashboard/
 ├─ compose.yaml                        # Dashboard 独立部署配置
 ├─ env.example                         # Docker 部署环境变量模板
@@ -462,22 +525,39 @@ rewards-dashboard/
 ├─ docs/                               # README 截图
 └─ rewards-dashboard/                  # 需要复制到机器人项目的应用目录
    ├─ Dockerfile
-   ├─ package.json
-   ├─ env.example                      # 裸机运行环境变量模板
-   ├─ server.js                        # HTTP 服务、API 路由和事件接入
+   ├─ package.json                      # version 字段是页脚版本的最后回落值
+   ├─ env.example                       # 裸机运行环境变量模板
+   ├─ server.js                         # HTTP 服务、API 路由和事件接入
+   ├─ scripts/
+   │  └─ clean-historical-credentials.js # 清理历史凭据残留
    ├─ lib/
-   │  ├─ apiClient.js                  # Control API 客户端和 SSE 日志转换
-   │  ├─ eventHub.js                   # SSE 连接与浏览器广播
-   │  ├─ parser.js                     # 英文/中文日志解析器
-   │  ├─ store.js                      # SQLite 数据存储与状态归并
-   │  └─ scheduler.js                  # 控制台本地计划任务
+   │  ├─ apiClient.js                   # Control API 客户端和 SSE 日志转换
+   │  ├─ multiEventHub.js               # 每台服务器一条 SSE，合并广播给浏览器
+   │  ├─ eventHub.js                    # 单台服务器的 SSE 与重连
+   │  ├─ connections.js                 # 多服务器连接管理与健康检查
+   │  ├─ parser.js                      # 英文/中文日志解析器
+   │  ├─ activityModel.js               # 活动状态与积分归因模型
+   │  ├─ activityStore.js               # 活动明细存储
+   │  ├─ outcome.js                     # 运行结果（成功/停止/中断/失败）判定
+   │  ├─ store.js                       # SQLite 数据存储与状态归并
+   │  ├─ serverSql.js                   # 按服务器隔离的查询
+   │  ├─ serverDataMigration.js         # 单服务器 → 多服务器数据库迁移
+   │  ├─ legacyExport.js                # 单服务器导出
+   │  ├─ redact.js                      # 敏感字段脱敏
+   │  ├─ historicalCredentials.js       # 历史凭据处理
+   │  └─ scheduler.js                   # 控制台本地计划任务
    └─ public/
-      ├─ app.js                        # 前端入口和全局控制
+      ├─ app.js                        # 前端入口、控制条和全局状态
       ├─ i18n.js                       # 界面翻译、语言状态与英文回退
       ├─ locales.js                    # 多语言注册表与主流语言词包
+      ├─ serverViews.js                # 按服务器复用各标签页
+      ├─ pointsGoal.js                 # 积分目标提醒
+      ├─ emailMask.js                  # 邮箱地址隐藏
+      ├─ themeSelector.js              # 主题下拉框与配色预览
       ├─ charts.js                     # SVG 图表、时间线和热力图
       ├─ sw.js                         # PWA 离线缓存
-      └─ views/                        # 各标签页实现
+      ├─ themes/                       # 上游主题与本分支自研主题
+      └─ views/                        # 各标签页实现（含 connections、activityTable）
 ```
 
 ## 仓库信息
@@ -486,5 +566,6 @@ rewards-dashboard/
 | ------------ | --------------------------------------------------------------------------------------------------------- |
 | 上游仓库     | [mgrimace/rewards-dashboard](https://github.com/mgrimace/rewards-dashboard)（main 分支）    |
 | 本仓库       | [zhang00963/rewards-dashboard](https://github.com/zhang00963/rewards-dashboard) `main` 分支 |
-| 应用包版本   | `1.2.8`；Docker 构建优先使用 `APP_VERSION` 构建参数，其次沿用源码中的版本，最后回落到 `package.json` 的 `version`；`node server.js` 直接运行时显示 `Development` |
-| 最后同步上游 | 2026-10-01                                                                                                |
+| 应用包版本   | `2.3.0.1`（在上游三段版本号后追加第四段修订号）；Docker 构建优先使用 `APP_VERSION` 构建参数，其次沿用源码中的版本，最后回落到 `package.json` 的 `version`；`node server.js` 直接运行时显示 `Development` |
+| 最后同步上游 | 已合并上游 `v2.3.0`（`d1d8295`），同步日期 2026-12-08；上一次同步基线为 `0afbfe8`（2026-09-15） |
+| 版本约定     | 本分支版本号以 `上游版本 + 第四段修订号` 表示：上游发布 `X.Y.Z` 后，本分支合并并发布 `X.Y.Z.1`；同一上游版本的后续修复继续递增第四段（`X.Y.Z.2`、`X.Y.Z.3`…）；纯本分支修复只递增第四段，不改动上游三段号，Git 标签同样使用 `vX.Y.Z.N` |

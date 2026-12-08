@@ -9,26 +9,62 @@ const DOCKER_TS_RE = /^(\S+)\s([\s\S]*)$/;
 const APP_LINE_RE =
   /^\[([^\]]+)\]\s\[([^\]]+)\]\s\[([^\]]+)\]\s(\S+)\s\[([^\]]+)\]\s([\s\S]*)$/;
 
-const ACCOUNT_START_RE = /^Starting account:\s(\S+)\s\|\sgeoLocale:\s(.*)$/;
+const ACCOUNT_START_RE =
+  /^Starting account:\s(\S+)\s\|\sgeoLocale:\s([^|]*?)\s*(?:\|.*)?$/;
 const ACCOUNT_START_ZH_RE =
   /^开始处理账户[:：]\s*(\S+)\s*\|\s*geoLocale:\s*([^|]+?)(?:\s*\|\s*locale:\s*(\S+))?(?:\s*\|\s*缓存区域:\s*(\S+))?\s*$/;
 const ACCOUNT_END_RE =
-  /^Completed account:\s(\S+)\s\|\spointsGained=(-?\d+)\s\|\spreviousBalance=(\d+)\s\|\scurrentBalance=(\d+)\s\|\sdurationSeconds=([\d.]+)$/;
-// Newer script builds keep the structured event titles but localize the
-// message labels. Accept both formats so existing dashboard databases and
-// mixed-version bot logs continue to work.
-// 4.3.6 keeps the ACCOUNT-END title but picks the label at runtime - "账户完成"
-// when everything passed, "账户存在失败活动" when the account had failed
-// activities. Anchor on the stable field tail instead of the label prefix so
-// every current and future label variant under this title keeps parsing.
+  /^(?:Completed|Finished) account:\s(\S+)\s\|\spointsGained=(-?\d+(?:\.\d+)?|unknown)\s\|\spreviousBalance=(\d+(?:\.\d+)?)\s\|\scurrentBalance=(\d+(?:\.\d+)?)\s\|\sdurationSeconds=([\d.]+)(?:\s\|\sstatus=(\S+))?(?:\s\|\sreason=("(?:[^"\\]|\\.)*"|[\s\S]*?))?(?:\s\|\sactivities:\s([\s\S]*))?$/;
+// The Chinese builds keep the structured event titles but localize the message
+// labels, and 4.3.6 picks the label at runtime - "账户完成" when everything
+// passed, "账户存在失败活动" when the account had failed activities. Anchor on
+// the stable field tail and accept the newer status/reason/activities tail
+// optionally, so every label variant under this title keeps parsing.
 const ACCOUNT_END_ZH_RE =
-  /^[^|]*?[:：]\s*(\S+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*持续秒数=([\d.]+)$/;
+  /^[^|]*?[:：]\s*(\S+)\s*\|\s*获得积分=(-?\d+(?:\.\d+)?|unknown)\s*\|\s*原余额=(\d+(?:\.\d+)?)\s*\|\s*现余额=(\d+(?:\.\d+)?)\s*\|\s*持续秒数=([\d.]+)(?:\s*\|\s*状态=(\S+))?(?:\s*\|\s*原因=([\s\S]+?))?(?:\s*\|\s*活动[:：]\s*([\s\S]*))?$/;
 const ACCOUNT_ERR_RE = /^(\S+@\S+):\s([\s\S]*)$/;
 const ACCOUNT_ERR_ZH_RE = /^(\S+@\S+)\s*\|\s*错误=([\s\S]+)$/;
 const ACCOUNT_SKIP_ZH_RE =
   /^跳过账户[:：]\s*(\S+@\S+)\s*\|\s*原因=([^|]+)(?:\s*\|\s*持续秒数=([\d.]+))?\s*$/;
 const ACCOUNT_SKIP_RE =
   /^Skipped account:\s*(\S+@\S+)\s*\|\s*reason=([^|]+)(?:\s*\|\s*durationSeconds=([\d.]+))?\s*$/;
+
+// "<activity> | <state> | points earned: <n|unverified>[ | <detail>]"
+const ACTIVITY_RESULT_RE =
+  /^(.+?)\s\|\s([^|]+?)\s\|\spoints earned:\s(-?\d+(?:\.\d+)?|unverified)(?:\s\|\s([\s\S]*))?$/;
+const ACTIVITY_PROMOTION_RE = /^(.+?):\s*["“](.+)["”]$/;
+// ACCOUNT-END tail, e.g. "8 completed, 6 incomplete, 2 unavailable, 3 not applicable"
+const ACTIVITY_COUNT_RE = /(\d+)\s(completed|incomplete|unavailable|not applicable)/g;
+
+// The Chinese feeds carry the outcome in the label text instead of a status=
+// field: "账户存在失败活动" / "账户处理结束，存在失败活动". Map that to the
+// equivalent v5 outcome so the account and run views stay accurate.
+function zhOutcomeFromLabel(message) {
+  if (/存在失败活动/.test(message)) return "partial";
+  return null;
+}
+
+function parseActivityCounts(raw) {
+  if (!raw) return null;
+  const keys = {
+    completed: "completed",
+    incomplete: "incomplete",
+    unavailable: "unavailable",
+    "not applicable": "notApplicable",
+  };
+  const counts = {};
+  for (const m of raw.matchAll(ACTIVITY_COUNT_RE)) counts[keys[m[2]]] = Number(m[1]);
+  return Object.keys(counts).length ? counts : null;
+}
+
+function activityStatus(state) {
+  if (/^completed|request sent/i.test(state)) return "completed";
+  if (/unavailable/i.test(state)) return "unavailable";
+  if (/not applicable/i.test(state)) return "notApplicable";
+  if (/failed/i.test(state)) return "failed";
+  if (/skipped/i.test(state)) return "skipped";
+  return "unconfirmed";
+}
 
 // src/index.ts's per-account flow wrapper (Mobile.ts / Desktop.ts) logs this
 // under title FLOW at ERROR level when an account's automation throws -
@@ -39,32 +75,37 @@ const ACCOUNT_SKIP_RE =
 // worker that's still silently in progress - it never leaves 'running'.
 // Observed in production for both the mobile and desktop flow wrappers, so
 // this is treated as an equally authoritative account-level failure signal.
+// v4 logged "Mobile flow failed" / "Desktop flow failed"; v5 logs "Account
+// flow failed" - all three are accepted.
 const FLOW_FAILED_RE =
-  /^(?:Mobile|Desktop) flow failed for\s(\S+@\S+):\s([\s\S]*)$/;
+  /^(?:Mobile|Desktop|Account) flow failed for\s(\S+@\S+):\s([\s\S]*)$/;
 const FLOW_FAILED_ZH_RE =
-  /^(\S+@\S+)\s*的(?:移动端|桌面端)?流程失败[:：]\s*([\s\S]*)$/;
+  /^(\S+@\S+)\s*的[^|]*?流程失败[:：]\s*([\s\S]*)$/;
 const RUN_START_RE =
   /^Starting Microsoft Rewards Script\s\|\sv([\w.\-]+)\s\|\sAccounts:\s(\d+)\s\|\sClusters:\s(\d+)$/;
 const RUN_START_ZH_RE =
   /^启动微软奖励脚本\s*\|\s*v([\w.\-]+)\s*\|\s*账户数:\s*(\d+)\s*\|\s*集群数:\s*(\d+)$/;
 const RUN_END_RE =
-  /^Completed all accounts\s\|\saccountsProcessed=(\d+)\s\|\spointsGained=(-?\d+)\s\|\spreviousBalance=(\d+)\s\|\scurrentBalance=(\d+)\s\|\sruntimeMinutes=([\d.]+)$/;
+  /^(?:Completed all accounts|Run interrupted)\s\|\saccountsProcessed=(\d+)\s\|\spointsGained=(-?\d+(?:\.\d+)?|unknown)\s\|\spreviousBalance=(\d+(?:\.\d+)?)\s\|\scurrentBalance=(\d+(?:\.\d+)?)\s\|\sruntimeMinutes=([\d.]+)(?:\s\|\sstatus=(\S+))?$/;
 // Same conditional-label change for RUN-END: "全部账户完成" on a clean run,
-// "账户处理结束，存在失败活动" when any account/worker failed (the bot also
-// exits with code 1 in that case). Match on the field tail only.
+// "账户处理结束，存在失败活动" when any account or worker failed (the bot exits
+// with code 1 in that case). Match on the field tail only.
 const RUN_END_ZH_RE =
-  /^[^|]*?\|\s*处理账户数=(\d+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*运行分钟数=([\d.]+)$/;
+  /^(?:[^|]*?)\|\s*处理账户数=(\d+)\s*\|\s*获得积分=(-?\d+(?:\.\d+)?|unknown)\s*\|\s*原余额=(\d+(?:\.\d+)?)\s*\|\s*现余额=(\d+(?:\.\d+)?)\s*\|\s*运行分钟数=([\d.]+)(?:\s*\|\s*状态=(\S+))?$/;
 // src/index.ts's waitBeforeNextAccount() - with accountDelay, accounts start
 // one at a time now rather than together, so this wait can be a large
 // fraction of the run's total time.
 const ACCOUNT_DELAY_RE =
-  /^Waiting\s([\d.]+)\sseconds before starting the next account(?:\s\((\S+@\S+)\))?$/;
+  /^Waiting\s([\d.]+)\sseconds before starting the next account(?:\s\((\S+@\S+)\))?(?:\s\|\swaitMs=\d+)?$/;
 const ACCOUNT_DELAY_ZH_RE =
-  /^等待\s*([\d.]+)\s*秒后开始下一个账户(?:\s*\((\S+@\S+)\))?$/;
+  /^等待\s*([\d.]+)\s*秒后开始下一个账户(?:\s*\((\S+@\S+)\))?/;
+// v5 logs streakProtectionEnabled=null when the protection state couldn't be
+// read, so "null" is a valid value alongside true/false. The Chinese variant
+// uses the same named groups so both feeds share one code path.
 const STREAK_PROTECTION_RE =
-  /^Snapshot complete\s\|\soffers=(\d+)\s\|\sreportable=(\d+)\s\|\sstreaks=(\d+)\s\|\sstreakProtectionEnabled=(true|false)\s\|\sstreakProtectionRemainingDays=(\d+|null)\s\|\sstreakCounter=(\d+|null)\s\|\slevel=([^|]+)\s\|\saccount=(\S+@\S+)$/;
+  /^Snapshot complete\s\|\soffers=\d+\s\|\sreportable=\d+\s\|\sstreaks=\d+\s\|\sstreakProtectionEnabled=(?<enabled>true|false|null)\s\|\sstreakProtectionRemainingDays=(?<days>\d+|null)\s\|\sstreakCounter=(?<counter>\d+|null)\s\|\slevel=[^|]+\s\|\saccount=(?<email>\S+@\S+)$/;
 const STREAK_PROTECTION_ZH_RE =
-  /^快照完成\s*\|\s*offers=(\d+)\s*\|\s*可上报=(\d+)\s*\|\s*streaks=(\d+)\s*\|\s*连续保护已启用=(true|false|null)\s*\|\s*连续保护剩余天数=(\d+|null)\s*\|\s*连续计数=(\d+|null)\s*\|\s*等级=([^|]+)\s*\|\s*账户=(\S+@\S+)\s*$/;
+  /^快照完成\s*\|\s*offers=(\d+)\s*\|\s*可上报=(\d+)\s*\|\s*streaks=(\d+)\s*\|\s*连续保护已启用=(?<enabled>true|false|null)\s*\|\s*连续保护剩余天数=(?<days>\d+|null)\s*\|\s*连续计数=(?<counter>\d+|null)\s*\|\s*等级=[^|]+\s*\|\s*账户=(?<email>\S+@\S+)\s*$/;
 
 // src/browser/auth/methods/PasswordlessLogin.ts - the only login flow that
 // logs an actual value a human needs to act on before the bot can proceed
@@ -89,6 +130,19 @@ const WRAPPER_LINE_RE = /^\[[^\]]*\]\s\[run_daily\.sh\]\s([\s\S]*)$/;
 const WRAPPER_LOCK_ACQUIRED_RE =
   /^Lock acquired successfully\s\(PID:\s*(\d+)\)$/;
 const WRAPPER_LOCK_RELEASED_RE = /^Lock released\s\(PID:\s*(\d+)\)$/;
+// Optional randomized delay before the run actually launches (the seconds
+// figure is authoritative; the "N minutes" part is rounded).
+const WRAPPER_SLEEP_RE = /^Sleeping for [^(]*\((\d+)\sseconds?\)$/;
+const WRAPPER_STARTING_RE = /^Starting script\.\.\.$/;
+// src/control-api/trigger.js, when skipIfRunning is on and /start returns 409.
+const TRIGGER_SKIPPED_RE =
+  /^(?:\[trigger\]\s)?A run is already in progress\.\sSkipping as configured\.$/;
+
+// "[POINTS] Earnable today | Mobile: unknown | Browser: 60 | App: pending mobile sign-in | <email> | locale: en-CA"
+const EARNABLE_RE =
+  /^Earnable today\s\|\sMobile:\s([^|]+?)\s\|\sBrowser:\s([^|]+?)\s\|\sApp:\s([^|]+?)\s\|\s(\S+@\S+)\s/;
+const APP_POINTS_RE = /^App points available:\s*(\d+)$/;
+const numberOrNull = (v) => (/^\d+$/.test(v.trim()) ? Number(v) : null);
 // "Script finished" is printed right before the wrapper's natural exit
 // (which is what triggers the EXIT trap that logs "Lock released"). Kept as
 // its own event kind (see store.js) rather than folded into "Lock released",
@@ -105,7 +159,8 @@ const WRAPPER_SCRIPT_COMPLETED_RE =
 // observed in production as "ERROR: Script failed (via API)!" when the run
 // was invoked through the Control API, vs. the bare form for a cron-invoked
 // run.
-const WRAPPER_SCRIPT_FAILED_RE = /^ERROR: Script failed(?:\s*\(via API\))?!$/;
+const WRAPPER_SCRIPT_FAILED_RE =
+  /^ERROR: Script failed(?:\s*\((?:via API|exit code \d+)\))?[!.]$/;
 
 // Cluster worker lifecycle, e.g.:
 // [MAIN] [WARN] MAIN [CLUSTER-WORKER-EXIT] Worker 34781 exit | Code: 0 | Signal: n/a | Active workers: 0
@@ -118,6 +173,49 @@ const CLUSTER_WORKER_EXIT_RE =
   /^Worker\s+(\d+)\s+exit\s+\|\s+Code:\s*(-?\d+|n\/a)\s+\|\s+Signal:\s*([^|]+)\s+\|\s+Active workers:\s*(\d+)$/;
 const CLUSTER_WORKER_EXIT_ZH_RE =
   /^worker\s+(\d+)\s+退出\s*\|\s*代码:\s*(-?\d+|n\/a)\s*\|\s*信号:\s*([^|]+)\s*\|\s*活跃worker数:\s*(\d+)$/i;
+
+// v5's Control API (src/control-api/processManager.js _finalize) logs the
+// final outcome of every run it launched - cron runs included, since
+// run_daily.sh triggers through the API - under title CONTROLLER:
+//   "Run completed (code 0)."            every account fully succeeded
+//   "Run partial (code 0)."              finished, but some features were incomplete
+//   "Run interrupted (code 1)."          did not finish
+//   "Run cancelled (code 143)."          stopped on request
+//   "Run failed (error: <message>)."     no accounts ran / spawn failure
+//   "Run cancelled (code 143 / signal SIGTERM)."
+// It is written to the same ordered log stream right after RUN-END, so unlike
+// RUN-END's own status= (which reads "partial" even for a cancelled run) and
+// unlike the separate /status exit event, it needs no timing heuristics.
+const CONTROLLER_OUTCOME_RE =
+  /^Run (completed|partial|interrupted|failed|cancelled) \((?:error: ([\s\S]*)|code (-?\d+|n\/a)(?: \/ signal (\S+))?)\)\.$/;
+
+/**
+ * v5 logs the account's reason as a JSON string (reason="...", with embedded
+ * quotes escaped) built by joining every outstanding feature with "; ". The
+ * same feature can appear twice (e.g. one quota check reported from both the
+ * DESKTOP and MOBILE flows), so exact duplicate items are dropped.
+ */
+function decodeReason(raw) {
+  if (raw == null) return null;
+  let text = String(raw).trim();
+  if (text.startsWith('"')) {
+    try {
+      text = JSON.parse(text);
+    } catch {
+      text = text.replace(/^"|"$/g, "");
+    }
+  }
+  const seen = new Set();
+  const items = [];
+  for (const part of text.split(/;\s+/)) {
+    const item = part.trim();
+    if (item && !seen.has(item)) {
+      seen.add(item);
+      items.push(item);
+    }
+  }
+  return items.join("; ") || null;
+}
 
 /**
  * Strips the leading Docker timestamp, returns { dockerTs, rest }.
@@ -151,6 +249,7 @@ function parseLine(rawLine) {
     ts: dockerTs,
     appTime,
     userName,
+    accountName: userName.toUpperCase() === "MAIN" ? null : userName,
     level: level.toLowerCase(),
     platform,
     title,
@@ -178,6 +277,9 @@ function parseLine(rawLine) {
       }
       break;
     }
+    // v5 logs an account with status=skipped under ACCOUNT-SKIP instead of
+    // ACCOUNT-END, with an otherwise identical message.
+    case "ACCOUNT-SKIP":
     case "ACCOUNT-END": {
       const am = ACCOUNT_END_RE.exec(message) || ACCOUNT_END_ZH_RE.exec(message);
       if (am) {
@@ -185,31 +287,53 @@ function parseLine(rawLine) {
           ...base,
           kind: "account-end",
           email: am[1],
-          gained: Number(am[2]),
+          gained: am[2] === "unknown" ? null : Number(am[2]),
           oldPoints: Number(am[3]),
           newPoints: Number(am[4]),
           durationSec: Number(am[5]),
+          // v4's "Completed account:" line carries no status= and was only
+          // ever logged for a successful account; the localized 4.3.x labels
+          // carry the outcome in their text instead.
+          accountStatus:
+            am[6] || zhOutcomeFromLabel(message) || "completed",
+          error: decodeReason(am[7]),
+          activityCounts: parseActivityCounts(am[8]),
         };
       }
+      // v4: "Skipped account: <email> | reason=Fraud_UserWarning_BotScore_UX | ..."
+      // (its Control API never parses this line, so the dashboard keeps it).
+      const sk =
+        ACCOUNT_SKIP_RE.exec(message) || ACCOUNT_SKIP_ZH_RE.exec(message);
+      if (sk)
+        return {
+          ...base,
+          kind: "account-skip-v4",
+          email: sk[1].trim().toLowerCase(),
+          reason: sk[2],
+        };
       break;
+    }
+    case "ACTIVITY-RESULT": {
+      const am = ACTIVITY_RESULT_RE.exec(message);
+      if (!am || !base.accountName) break;
+      const name = am[1].replace(/\u200b/g, "").trim();
+      const promo = ACTIVITY_PROMOTION_RE.exec(name);
+      return {
+        ...base,
+        kind: "activity-result",
+        email: base.accountName,
+        activity: promo ? promo[1].trim() : name,
+        title: promo ? promo[2].trim() : "",
+        activityStatus: activityStatus(am[2]),
+        pointsGained: am[3] === "unverified" ? null : Number(am[3]),
+        reason: am[4] ? am[4].trim() : null,
+      };
     }
     case "ACCOUNT-ERROR": {
       const am = ACCOUNT_ERR_RE.exec(message) || ACCOUNT_ERR_ZH_RE.exec(message);
       if (am)
         return { ...base, kind: "account-error", email: am[1], error: am[2] };
       return { ...base, kind: "account-error", email: null, error: message };
-    }
-    case "ACCOUNT-SKIP": {
-      const am = ACCOUNT_SKIP_RE.exec(message) || ACCOUNT_SKIP_ZH_RE.exec(message);
-      if (am)
-        return {
-          ...base,
-          title: "ACCOUNT-ERROR",
-          kind: "account-error",
-          email: am[1],
-          error: `${am[2].trim()}${am[3] ? ` (${am[3]}s)` : ""}`,
-        };
-      break;
     }
     case "RUN-START": {
       const am = RUN_START_RE.exec(message) || RUN_START_ZH_RE.exec(message);
@@ -231,10 +355,13 @@ function parseLine(rawLine) {
           ...base,
           kind: "run-end",
           accountsProcessed: Number(am[1]),
-          totalGained: Number(am[2]),
+          totalGained: am[2] === "unknown" ? null : Number(am[2]),
           oldTotal: Number(am[3]),
           newTotal: Number(am[4]),
           runtimeMin: Number(am[5]),
+          // null on v4, whose RUN-END has no status=; the localized labels say
+          // the same thing in their text.
+          terminalStatus: am[6] || zhOutcomeFromLabel(message),
         };
       }
       break;
@@ -257,13 +384,19 @@ function parseLine(rawLine) {
         return {
           ...base,
           kind: "streak-protection",
-          email: protection[8],
+          email: protection.groups.email,
           enabled:
-            protection[4] === "null" ? null : protection[4] === "true",
+            protection.groups.enabled === "null"
+              ? null
+              : protection.groups.enabled === "true",
           remainingDays:
-            protection[5] === "null" ? null : Number(protection[5]),
+            protection.groups.days === "null"
+              ? null
+              : Number(protection.groups.days),
           streakCounter:
-            protection[6] === "null" ? null : Number(protection[6]),
+            protection.groups.counter === "null"
+              ? null
+              : Number(protection.groups.counter),
         };
       }
       break;
@@ -282,23 +415,62 @@ function parseLine(rawLine) {
       break;
     }
     case "FLOW": {
-      // Reuses the existing "account-error" event kind (not a new kind) so
-      // the store's resolution-counting and orphan-cleanup logic - all of
-      // which is keyed off title === 'ACCOUNT-ERROR', not "kind" - picks
-      // this up for free with no store.js changes needed. The original
-      // "FLOW" title/message are still fully recoverable from `raw`.
+      // Reported as an "account-error" event; the store keys its
+      // account-resolution logic off `kind`, so the original FLOW title is
+      // left intact.
       if (level.toLowerCase() === "error") {
         const fm = FLOW_FAILED_RE.exec(message) || FLOW_FAILED_ZH_RE.exec(message);
         if (fm) {
           return {
             ...base,
-            title: "ACCOUNT-ERROR",
             kind: "account-error",
             email: fm[1],
             error: fm[2],
           };
         }
       }
+      break;
+    }
+    case "CONTROLLER": {
+      const cm = CONTROLLER_OUTCOME_RE.exec(message);
+      if (cm) {
+        return {
+          ...base,
+          kind: "controller-outcome",
+          outcome: cm[1],
+          error: cm[2] || null,
+          code: cm[3] == null || cm[3] === "n/a" ? null : Number(cm[3]),
+          signal: cm[4] || null,
+        };
+      }
+      break;
+    }
+    case "POINTS": {
+      const em = EARNABLE_RE.exec(message);
+      if (em && base.accountName) {
+        return {
+          ...base,
+          kind: "earnable",
+          email: base.accountName,
+          mobile: numberOrNull(em[1]),
+          browser: numberOrNull(em[2]),
+          app: numberOrNull(em[3]),
+        };
+      }
+      const ap = APP_POINTS_RE.exec(message);
+      if (ap && base.accountName) {
+        return { ...base, kind: "earnable", email: base.accountName, app: Number(ap[1]) };
+      }
+      break;
+    }
+    // v5b3 logs the wrapper's own lifecycle in the app format.
+    case "RUN_DAILY.SH": {
+      const ev = wrapperMessageEvent(dockerTs, message, clean);
+      if (ev) return ev;
+      break;
+    }
+    case "TRIGGER": {
+      if (TRIGGER_SKIPPED_RE.test(message)) return wrapperSkippedEvent(dockerTs, clean);
       break;
     }
     case "CLUSTER-WORKER-EXIT": {
@@ -323,6 +495,26 @@ function parseLine(rawLine) {
       }
       break;
     }
+    // "No further available steps | offerId=... | progress=6/8 | lockedOrDisabled=2"
+    // Logged once per flow (desktop and mobile) when a run has no steps left to
+    // try. It is the only place the script reports a card's overall progress.
+    case "PUNCHCARD-BROWSER": {
+      const offer = /\bofferId=([^\s|]+)/.exec(message);
+      const prog = /\bprogress=(\d+)\/(\d+)/.exec(message);
+      if (offer && prog && userName.includes("@")) {
+        const locked = /\blockedOrDisabled=(\d+)/.exec(message);
+        return {
+          ...base,
+          kind: "punchcard-progress",
+          email: userName.trim().toLowerCase(),
+          offerId: offer[1],
+          done: Number(prog[1]),
+          total: Number(prog[2]),
+          locked: locked ? Number(locked[1]) : null,
+        };
+      }
+      break;
+    }
     default:
       break;
   }
@@ -337,11 +529,30 @@ function parseLine(rawLine) {
  * Returns null for lines that don't match at all, or a 'generic' event for
  * wrapper lines that aren't one of the specific lifecycle events we track.
  */
+function wrapperSkippedEvent(dockerTs, clean) {
+  return {
+    ts: dockerTs,
+    userName: "run_daily.sh",
+    level: "warn",
+    platform: "MAIN",
+    title: "WRAPPER",
+    message: "Scheduled run skipped: a run was already in progress",
+    raw: clean,
+    kind: "wrapper-run-skipped",
+  };
+}
+
 function parseWrapperLine(dockerTs, clean) {
+  if (TRIGGER_SKIPPED_RE.test(clean.trim())) {
+    return wrapperSkippedEvent(dockerTs, clean);
+  }
+
   const wm = WRAPPER_LINE_RE.exec(clean);
   if (!wm) return null;
-  const message = wm[1];
+  return wrapperMessageEvent(dockerTs, wm[1], clean);
+}
 
+function wrapperMessageEvent(dockerTs, message, clean) {
   const base = {
     ts: dockerTs,
     userName: "run_daily.sh",
@@ -360,6 +571,14 @@ function parseWrapperLine(dockerTs, clean) {
   if (released)
     return { ...base, kind: "wrapper-lock-released", pid: released[1] };
 
+  const sleep = WRAPPER_SLEEP_RE.exec(message);
+  if (sleep)
+    return { ...base, kind: "wrapper-sleep", seconds: Number(sleep[1]) };
+
+  if (WRAPPER_STARTING_RE.test(message)) {
+    return { ...base, kind: "wrapper-starting" };
+  }
+
   if (WRAPPER_SCRIPT_COMPLETED_RE.test(message)) {
     return { ...base, kind: "wrapper-script-completed" };
   }
@@ -377,4 +596,4 @@ function parseWrapperLine(dockerTs, clean) {
   return null;
 }
 
-module.exports = { parseLine };
+module.exports = { parseLine, decodeReason };

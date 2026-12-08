@@ -27,7 +27,7 @@ export function el(tag, attrs = {}, html = "") {
   return node;
 }
 
-// fomrat
+// format
 
 const DASH = "\u2013";
 
@@ -57,16 +57,23 @@ export function fmtTime(iso) {
   if (!iso) return DASH;
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return DASH;
-  return d.toLocaleString(getIntlLocale(), {
+  const parts = new Intl.DateTimeFormat(getIntlLocale(), {
     timeZone: timeZone || undefined,
     year: "numeric",
-    month: "numeric",
+    month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
     second: "2-digit",
     hour12: getLocale() !== "zh-CN",
-  });
+  }).formatToParts(d);
+  // The explicit assembly below reproduces the bot's own English timestamp text;
+  // every other locale formats and joins natively instead.
+  if (getLocale() !== "en-US") return parts.map((part) => part.value).join("");
+  const get = (type) => parts.find((part) => part.type === type)?.value || "";
+  const date = `${get("month")} ${get("day")}, ${get("year")}`;
+  const clock = `${get("hour")}:${get("minute")}:${get("second")} ${get("dayPeriod").toLowerCase()}`;
+  return `${date} ${clock}`;
 }
 
 export function fmtRelative(iso) {
@@ -79,6 +86,24 @@ export function fmtRelative(iso) {
   const hours = Math.round(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.round(hours / 24)}d ago`;
+}
+
+// Like fmtRelative, but keeps the smaller unit so long-running items read
+// "2h 15m ago" instead of rounding to "2h ago". Floors (never rounds up) so
+// 1h 40m can't show as "2h". Used only where the extra precision matters.
+export function fmtRelativeDetailed(iso) {
+  if (!iso) return DASH;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return DASH;
+  const mins = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins ? `${hours}h ${remMins}m ago` : `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}d ${remHours}h ago` : `${days}d ago`;
 }
 
 export function fmtDuration(sec) {
@@ -95,6 +120,17 @@ export function fmtUptime(sec) {
   if (sec == null) return DASH;
   if (sec < 60) return `${Math.round(sec)}s`;
   return fmtDuration(sec);
+}
+
+// Whole seconds left in the wrapper's pre-run sleep, or null when not
+// sleeping (no sleep reported, already elapsed, or the bot is running).
+export function sleepRemainingSec(status) {
+  const sleep = status?.pendingSleep;
+  if (!sleep || status?.botRunning) return null;
+  const remaining = Math.ceil(
+    sleep.seconds - (Date.now() - Date.parse(sleep.sinceTs)) / 1000,
+  );
+  return Number.isFinite(remaining) && remaining > 0 ? remaining : null;
 }
 
 // day bucket
@@ -284,6 +320,17 @@ export function renderTicker(
   // running uninterrupted even though the text may have just been updated.
 }
 
+// two-step confirm
+
+// A confirm button renders where the button that armed it just was, so the
+// second click of a double-click would land on it. Ignore confirm clicks for a
+// moment after arming; a deliberate second click comes well after this.
+const CONFIRM_GUARD_MS = 600;
+
+export function confirmReady(armedAt) {
+  return armedAt == null || performance.now() - armedAt >= CONFIRM_GUARD_MS;
+}
+
 // other
 
 export function debounce(fn, ms = 250) {
@@ -295,25 +342,59 @@ export function debounce(fn, ms = 250) {
 }
 
 const PILLS = {
+  full: ["pill-success", "Complete"],
   success: ["pill-success", "Success"],
+  partial: ["pill-warn", "Partial"],
+  skipped: ["pill-idle", "Skipped"],
   done: ["pill-success", "Done"],
   error: ["pill-error", "Error"],
   crashed: ["pill-error", "Crashed"],
   interrupted: ["pill-warn", "Interrupted"],
   stopped: ["pill-warn", "Stopped"],
+  stalled: ["pill-warn", "Stalled"],
   running: ["pill-running", "Running"],
   starting: ["pill-running", "Starting"],
   stopping: ["pill-warn", "Stopping"],
   pending: ["pill-pending", "Pending"],
+  sleeping: ["pill-pending", "Sleeping"],
   idle: ["pill-idle", "Idle"],
 };
 
+const STATUS_ALIASES = {
+  full: "success",
+  done: "success",
+  completed: "success",
+  partial: "success",
+  crashed: "error",
+  failed: "error",
+  cancelled: "stopped",
+};
+
+export function runAccountMap(status) {
+  return new Map(
+    (status?.bot?.run?.accounts || [])
+      .filter((account) => account?.email)
+      .map((account) => [account.email.trim().toLowerCase(), account]),
+  );
+}
+
+export function accountDisplayStatus(account, runAccount, runActive = false) {
+  const watchdogStall =
+    account.status === "error" &&
+    account.lastError === "Run stalled before this account finished";
+  if (watchdogStall && runActive && runAccount && runAccount.success == null)
+    return "running";
+  return account.status;
+}
+
 export function pillParts(status) {
-  const [cls, label] = PILLS[status] || PILLS.idle;
+  const normalized = STATUS_ALIASES[status] || status;
+  const [cls, label] = PILLS[normalized] || PILLS.idle;
   return { cls, label };
 }
 
-export function statusPill(status) {
+export function statusPill(status, title = "") {
   const { cls, label } = pillParts(status);
-  return `<span class="pill ${cls}">${label}</span>`;
+  const attr = title ? ` title="${escapeAttr(title)}"` : "";
+  return `<span class="pill ${cls}"${attr}>${label}</span>`;
 }

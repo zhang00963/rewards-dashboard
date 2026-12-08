@@ -25,6 +25,7 @@ export interface ThemePalette {
   // Semantic
   positive: string; // income, success
   negative: string; // expense, danger (was 'danger' in todo)
+  warning: string; // caution, amber state
 
   // Data intensity levels used by charts, heatmaps and highlighted cards
   energyLowBg: string;

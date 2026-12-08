@@ -3,11 +3,48 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
+const { serverSql } = require("./serverSql");
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const DB_FILE = path.join(DATA_DIR, "dashboard.sqlite");
 
 const MAX_ACTIVITY_ROWS = 5000;
+// Pruning in batches avoids a COUNT(*) + DELETE on every single insert.
+const ACTIVITY_PRUNE_SLACK = 250;
+
+// How often the persisted lastTs cursor is flushed for log lines that change
+// nothing (see apply()). Lines that do change state persist it immediately.
+const LAST_TS_FLUSH_MS = 30 * 1000;
+
+// Exit codes the Control API reports for a run stopped from outside
+// (SIGINT/SIGKILL/SIGTERM surfaced as 128+n).
+const STOP_SIGNAL_BY_CODE = { 130: "SIGINT", 137: "SIGKILL", 143: "SIGTERM" };
+
+// Signals that mean "someone stopped it". Anything else (SIGSEGV, SIGABRT...)
+// is the process crashing, not an intentional stop.
+const STOP_SIGNALS = new Set(["SIGINT", "SIGTERM", "SIGKILL", "SIGHUP"]);
+
+// The Control API's own run outcomes (CONTROLLER log line / /status
+// lastExit.status). Anything else is treated as "not reported" (v4).
+const RUN_OUTCOMES = new Set([
+  "completed",
+  "partial",
+  "interrupted",
+  "failed",
+  "cancelled",
+]);
+
+// Account outcome (the script's status=) -> the dashboard's account status.
+// "partial" means the account ran to the end with some features incomplete,
+// which is still a successful run for that account; the raw outcome is kept
+// in last_outcome so the distinction survives.
+const ACCOUNT_STATUS_BY_OUTCOME = {
+  completed: "success",
+  partial: "success",
+  skipped: "skipped",
+  cancelled: "stopped",
+  failed: "error",
+};
 
 // Last-resort cutoff for a 'running' row whose account roster never filled
 // (see the run-start case in apply() below) - e.g. the process died after
@@ -18,6 +55,9 @@ const MAX_ACTIVITY_ROWS = 5000;
 // longer still waiting on a manual login-approval prompt - so this only
 // exists to bound a truly abandoned run, not to police normal durations.
 const RUN_STALE_BACKSTOP_MS = 20 * 60 * 60 * 1000;
+
+// Extra time a pre-run sleep stays shown past its nominal end.
+const SLEEP_EXPIRY_SLACK_MS = 2 * 60 * 1000;
 
 // How long to wait after the last ACCOUNT-END/ACCOUNT-ERROR before assuming
 // the bot's own RUN-END is never coming and closing the run ourselves. The
@@ -53,6 +93,13 @@ const RUN_NO_ACTIVITY_STALE_MS = 90 * 60 * 1000;
 // log lines at all to trigger a check from apply().
 const ZERO_START_WATCHDOG_INTERVAL_MS = 60 * 1000;
 
+// Rewards reset on the local calendar day (the container's TZ).
+function startOfLocalDay(ts) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.toISOString();
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -70,10 +117,26 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_points INTEGER,
     last_duration_sec REAL,
     last_error TEXT,
+    last_outcome TEXT,
     streak_protection_enabled INTEGER,
     streak_protection_remaining_days INTEGER,
     streak_counter INTEGER,
-    streak_protection_updated_at TEXT
+    streak_protection_updated_at TEXT,
+    last_activity_counts TEXT,
+    last_earnable TEXT
+) STRICT;
+
+-- Today's per-activity results (from ACTIVITY-RESULT log lines); rewards reset daily.
+CREATE TABLE IF NOT EXISTS account_activities (
+    email TEXT NOT NULL,
+    activity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    points_gained REAL,
+    reason TEXT,
+    ts TEXT NOT NULL,
+    run_start TEXT,
+    PRIMARY KEY (email, activity, title)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS account_history (
@@ -100,7 +163,8 @@ CREATE TABLE IF NOT EXISTS runs (
     new_total INTEGER,
     runtime_min REAL,
     exit_code INTEGER,
-    exit_signal TEXT
+    exit_signal TEXT,
+    outcome TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_runs_start ON runs(start_ts);
 
@@ -120,19 +184,42 @@ CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity(ts);
 `;
 
 class Store {
-  constructor() {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    this.db = new DatabaseSync(DB_FILE);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec(SCHEMA);
-    this._migrate();
+  // dbFile may be ":memory:" (tests).
+  constructor({ dbFile = DB_FILE, db = null, serverId = null, readOnly = false } = {}) {
+    if (serverId !== null && (typeof serverId !== "string" || !serverId))
+      throw new Error("A valid server ID is required.");
+    if (!db && dbFile !== ":memory:") fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+    this.db = db || new DatabaseSync(dbFile);
+    this._ownsDb = !db;
+    this.serverId = serverId;
+    if (this._ownsDb) {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+    }
+    if (serverId === null) {
+      this.db.exec(SCHEMA);
+      this._migrate();
+    } else {
+      for (const table of ["meta", "accounts", "account_activities", "account_history", "runs", "activity"]) {
+        const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+        if (!cols.some((col) => col.name === "server_id"))
+          throw new Error(`The ${table} table is not server-scoped.`);
+      }
+    }
     this._prepare();
     this._lastTs = this._readMeta("lastTs");
-    this._autoCloseTimer = null;
+    this._lastTsDirty = false;
+    this._activityCount = this.stmts.countActivity.get().n;
+    // A run that goes quiet is only a hang if the silence happened while we
+    // were watching; time before this process booted doesn't count.
+    this._bootMs = Date.now();
+    this._settleTimer = null;
+    this._recentRunEnd = null;
     // Ephemeral (not persisted) - transient "waiting between accounts" state
     // is only meaningful while live, unlike everything else in this class.
     this._pendingDelay = null;
+    this._pendingSleep = null;
+    this._wrapperSkipped = false;
 
     // Completion evidence for the currently running process. Deliberately
     // NOT persisted - describes evidence from the live log stream only. If
@@ -145,7 +232,12 @@ class Store {
     // own, much shorter timeout than RUN_STALE_BACKSTOP_MS). Runs
     // independently of incoming events, since a truly dead run produces no
     // further events to trigger a check.
-    this._zeroStartWatchdog = setInterval(() => {
+    this._zeroStartWatchdog = readOnly ? null : setInterval(() => {
+      try {
+        this._flushLastTs();
+      } catch {
+        /* best-effort */
+      }
       try {
         this._tryCloseZeroStartRun();
       } catch {
@@ -157,7 +249,7 @@ class Store {
         /* best-effort safety net */
       }
     }, ZERO_START_WATCHDOG_INTERVAL_MS);
-    if (this._zeroStartWatchdog.unref) this._zeroStartWatchdog.unref();
+    if (this._zeroStartWatchdog?.unref) this._zeroStartWatchdog.unref();
   }
 
   _migrate() {
@@ -171,6 +263,8 @@ class Store {
       this.db.exec("ALTER TABLE runs ADD COLUMN exit_code INTEGER");
     if (!runCols.has("exit_signal"))
       this.db.exec("ALTER TABLE runs ADD COLUMN exit_signal TEXT");
+    if (!runCols.has("outcome"))
+      this.db.exec("ALTER TABLE runs ADD COLUMN outcome TEXT");
 
     const accountCols = new Set(
       this.db
@@ -179,193 +273,300 @@ class Store {
         .map((c) => c.name),
     );
     const accountMigrations = [
+      ["last_outcome", "TEXT"],
       ["streak_protection_enabled", "INTEGER"],
       ["streak_protection_remaining_days", "INTEGER"],
       ["streak_counter", "INTEGER"],
       ["streak_protection_updated_at", "TEXT"],
+      ["last_activity_counts", "TEXT"],
+      ["last_earnable", "TEXT"],
     ];
     for (const [name, type] of accountMigrations) {
       if (!accountCols.has(name))
         this.db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
     }
+
+    const activityCols = new Set(
+      this.db
+        .prepare("PRAGMA table_info(account_activities)")
+        .all()
+        .map((c) => c.name),
+    );
+    if (!activityCols.has("run_start"))
+      this.db.exec("ALTER TABLE account_activities ADD COLUMN run_start TEXT");
   }
 
   _prepare() {
+    const { filter, serverColumn, serverValue, prepare } = serverSql(this.db, this.serverId);
     this.stmts = {
-      getMeta: this.db.prepare("SELECT value FROM meta WHERE key = ?"),
-      setMeta: this.db.prepare(
-        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      getMeta: prepare(`SELECT value FROM meta WHERE ${filter} AND key = ?`),
+      setMeta: prepare(
+        `INSERT INTO meta (${serverColumn}key, value) VALUES (${serverValue}?, ?) ON CONFLICT(${serverColumn}key) DO UPDATE SET value = excluded.value`,
       ),
 
-      upsertAccountStart: this.db.prepare(`
-                INSERT INTO accounts (email, user_name, geo_locale, status, last_start_at)
-                VALUES (?, ?, ?, 'running', ?)
-                ON CONFLICT(email) DO UPDATE SET
+      upsertAccountStart: prepare(`
+                INSERT INTO accounts (${serverColumn}email, user_name, geo_locale, status, last_start_at)
+                VALUES (${serverValue}?, ?, ?, 'running', ?)
+                ON CONFLICT(${serverColumn}email) DO UPDATE SET
                     user_name = excluded.user_name,
                     geo_locale = excluded.geo_locale,
                     status = 'running',
+                    last_outcome = NULL,
+                    last_activity_counts = NULL,
+                    last_earnable = NULL,
                     last_start_at = excluded.last_start_at
             `),
-      upsertAccountEnd: this.db.prepare(`
-                INSERT INTO accounts (email, user_name, status, last_end_at, last_gained, last_points, last_duration_sec, last_error)
-                VALUES (?, ?, 'success', ?, ?, ?, ?, NULL)
-                ON CONFLICT(email) DO UPDATE SET
-                    status = 'success',
+      clearAccountActivities: prepare(
+        `DELETE FROM account_activities WHERE ${filter} AND email = ?`,
+      ),
+      clearStaleActivities: prepare(
+        `DELETE FROM account_activities WHERE ${filter} AND email = ? AND ts < ?`,
+      ),
+      getActivityResult: prepare(
+        `SELECT status, points_gained as pointsGained, run_start as runStart FROM account_activities WHERE ${filter} AND email = ? AND activity = ? AND title = ?`,
+      ),
+      getAccountStart: prepare(
+        `SELECT last_start_at as startAt FROM accounts WHERE ${filter} AND email = ?`,
+      ),
+      upsertActivityResult: prepare(`
+                INSERT INTO account_activities (${serverColumn}email, activity, title, status, points_gained, reason, ts, run_start)
+                VALUES (${serverValue}?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(${serverColumn}email, activity, title) DO UPDATE SET
+                    status = excluded.status,
+                    points_gained = excluded.points_gained,
+                    reason = excluded.reason,
+                    ts = excluded.ts,
+                    run_start = excluded.run_start
+            `),
+      allActivityResults: prepare(`
+                SELECT email, activity, title, status, points_gained as pointsGained, reason
+                FROM account_activities WHERE ${filter} ORDER BY ts ASC
+            `),
+      setActivityCounts: prepare(
+        `UPDATE accounts SET last_activity_counts = ? WHERE ${filter} AND email = ?`,
+      ),
+      getEarnable: prepare(
+        `SELECT last_earnable as value FROM accounts WHERE ${filter} AND email = ?`,
+      ),
+      setEarnable: prepare(
+        `UPDATE accounts SET last_earnable = ? WHERE ${filter} AND email = ?`,
+      ),
+      // last_points keeps its previous value when the new one is NULL: a
+      // failed/cancelled account reports a placeholder balance (the cluster
+      // master logs 0/0 for a worker that died), and a placeholder must not
+      // overwrite the last balance we actually saw.
+      upsertAccountEnd: prepare(`
+                INSERT INTO accounts (${serverColumn}email, user_name, status, last_end_at, last_gained, last_points, last_duration_sec, last_error, last_outcome)
+                VALUES (${serverValue}?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(${serverColumn}email) DO UPDATE SET
+                    status = excluded.status,
                     last_end_at = excluded.last_end_at,
                     last_gained = excluded.last_gained,
-                    last_points = excluded.last_points,
+                    last_points = COALESCE(excluded.last_points, last_points),
                     last_duration_sec = excluded.last_duration_sec,
-                    last_error = NULL
+                    last_error = excluded.last_error,
+                    last_outcome = excluded.last_outcome
             `),
-      upsertAccountError: this.db.prepare(`
-                INSERT INTO accounts (email, status, last_end_at, last_error)
-                VALUES (?, 'error', ?, ?)
-                ON CONFLICT(email) DO UPDATE SET
+      upsertAccountError: prepare(`
+                INSERT INTO accounts (${serverColumn}email, status, last_end_at, last_error, last_outcome)
+                VALUES (${serverValue}?, 'error', ?, ?, 'failed')
+                ON CONFLICT(${serverColumn}email) DO UPDATE SET
                     status = 'error',
                     last_end_at = excluded.last_end_at,
-                    last_error = excluded.last_error
+                    last_error = excluded.last_error,
+                    last_outcome = 'failed'
             `),
-      upsertStreakProtection: this.db.prepare(`
+      upsertStreakProtection: prepare(`
                 INSERT INTO accounts (
-                    email, user_name, status, streak_protection_enabled,
+                    ${serverColumn}email, user_name, status, streak_protection_enabled,
                     streak_protection_remaining_days, streak_counter,
                     streak_protection_updated_at
                 )
-                VALUES (?, ?, 'idle', ?, ?, ?, ?)
-                ON CONFLICT(email) DO UPDATE SET
+                VALUES (${serverValue}?, ?, 'idle', ?, ?, ?, ?)
+                ON CONFLICT(${serverColumn}email) DO UPDATE SET
                     user_name = excluded.user_name,
                     streak_protection_enabled = excluded.streak_protection_enabled,
                     streak_protection_remaining_days = excluded.streak_protection_remaining_days,
                     streak_counter = excluded.streak_counter,
                     streak_protection_updated_at = excluded.streak_protection_updated_at
             `),
-      insertHistory: this.db.prepare(
-        "INSERT INTO account_history (email, ts, points, gained, duration_sec) VALUES (?, ?, ?, ?, ?)",
+      insertHistory: prepare(
+        `INSERT INTO account_history (${serverColumn}email, ts, points, gained, duration_sec) VALUES (${serverValue}?, ?, ?, ?, ?)`,
       ),
-      historyForEmail: this.db.prepare(
-        "SELECT ts, points, gained, duration_sec as durationSec FROM account_history WHERE email = ? ORDER BY ts ASC",
+      historyForEmail: prepare(
+        `SELECT ts, points, gained, duration_sec as durationSec FROM account_history WHERE ${filter} AND email = ? ORDER BY ts ASC`,
       ),
-      deleteAccountRow: this.db.prepare("DELETE FROM accounts WHERE email = ?"),
-      deleteAccountHistory: this.db.prepare(
-        "DELETE FROM account_history WHERE email = ?",
+      deleteAccountRow: prepare(`DELETE FROM accounts WHERE ${filter} AND email = ?`),
+      deleteAccountHistory: prepare(
+        `DELETE FROM account_history WHERE ${filter} AND email = ?`,
       ),
-      deleteAccountActivity: this.db.prepare(
-        "DELETE FROM activity WHERE email = ?",
+      deleteAccountActivity: prepare(
+        `DELETE FROM activity WHERE ${filter} AND email = ?`,
       ),
-      allAccounts: this.db.prepare(`
+      allAccounts: prepare(`
                 SELECT email, user_name as userName, geo_locale as geoLocale, status,
                        last_start_at as lastStartAt, last_end_at as lastEndAt,
                        last_gained as lastGained, last_points as lastPoints,
                        last_duration_sec as lastDurationSec, last_error as lastError,
+                       last_outcome as lastOutcome,
                        streak_protection_enabled as streakProtectionEnabled,
                        streak_protection_remaining_days as streakProtectionRemainingDays,
                        streak_counter as streakCounter,
-                       streak_protection_updated_at as streakProtectionUpdatedAt
-                FROM accounts
+                       streak_protection_updated_at as streakProtectionUpdatedAt,
+                       last_activity_counts as lastActivityCounts,
+                       last_earnable as lastEarnable
+                FROM accounts WHERE ${filter}
                 ORDER BY COALESCE(last_end_at, last_start_at) DESC
             `),
 
-      insertRunStart: this.db.prepare(`
-                INSERT INTO runs (id, status, start_ts, version, total_accounts, clusters)
-                VALUES (?, 'running', ?, ?, ?, ?)
-                ON CONFLICT(id) DO NOTHING
+      insertRunStart: prepare(`
+                INSERT INTO runs (${serverColumn}id, status, start_ts, version, total_accounts, clusters)
+                VALUES (${serverValue}?, 'running', ?, ?, ?, ?)
+                ON CONFLICT(${serverColumn}id) DO NOTHING
             `),
-      findRunningRun: this.db.prepare(
-        `SELECT id, start_ts as startTs, total_accounts as totalAccounts FROM runs WHERE status = 'running' ORDER BY start_ts DESC LIMIT 1`,
+      findRunningRun: prepare(
+        `SELECT id, start_ts as startTs, total_accounts as totalAccounts FROM runs WHERE ${filter} AND status = 'running' ORDER BY start_ts DESC LIMIT 1`,
       ),
-      accountsStartedSince: this.db.prepare(`
+      accountsStartedSince: prepare(`
                 SELECT COUNT(DISTINCT email) as n
                 FROM activity
-                WHERE title = 'ACCOUNT-START' AND email IS NOT NULL AND ts >= ?
+                WHERE ${filter} AND kind = 'account-start' AND email IS NOT NULL AND ts >= ?
             `),
-      accountsResolvedSince: this.db.prepare(`
+      accountsResolvedSince: prepare(`
                 SELECT COUNT(DISTINCT email) as n, MAX(ts) as lastTs
                 FROM activity
-                WHERE title IN ('ACCOUNT-END', 'ACCOUNT-ERROR') AND email IS NOT NULL AND ts >= ?
+                WHERE ${filter} AND kind IN ('account-end', 'account-error') AND email IS NOT NULL AND ts >= ?
             `),
-      lastActivitySince: this.db.prepare(`
-                SELECT MAX(ts) as ts FROM activity WHERE ts >= ?
-            `),
-      lastLoginPromptKindSince: this.db.prepare(`
+      lastLoginPromptKindSince: prepare(`
                 SELECT kind FROM activity
-                WHERE ts >= ? AND kind IN ('login-number', 'login-number-resolved')
+                WHERE ${filter} AND ts >= ? AND kind IN ('login-number', 'login-number-resolved')
                 ORDER BY ts DESC LIMIT 1
             `),
-      sumHistorySince: this.db.prepare(`
+      sumHistorySince: prepare(`
                 SELECT COALESCE(SUM(gained), 0) as gained, COALESCE(SUM(points), 0) as points
-                FROM account_history WHERE ts >= ?
+                FROM account_history WHERE ${filter} AND ts >= ?
             `),
 
-      closeRun: this.db.prepare(`
-                UPDATE runs SET status = 'done', end_ts = ?, accounts_processed = ?,
-                    total_gained = ?, old_total = ?, new_total = ?, runtime_min = ?
-                WHERE id = ?
+      insertOrphanRunEnd: prepare(`
+                INSERT INTO runs (${serverColumn}id, status, end_ts, accounts_processed, total_gained, old_total, new_total, runtime_min, outcome)
+                VALUES (${serverValue}?, 'done', ?, ?, ?, ?, ?, ?, ?)
             `),
-      insertOrphanRunEnd: this.db.prepare(`
-                INSERT INTO runs (id, status, end_ts, accounts_processed, total_gained, old_total, new_total, runtime_min)
-                VALUES (?, 'done', ?, ?, ?, ?, ?, ?)
-            `),
-      recentRuns: this.db.prepare(`
+      recentRuns: prepare(`
                 SELECT id, status, start_ts as startTs, end_ts as endTs, version,
                        total_accounts as totalAccounts, clusters,
                        accounts_processed as accountsProcessed, total_gained as totalGained,
                        old_total as oldTotal, new_total as newTotal, runtime_min as runtimeMin,
-                       exit_code as exitCode, exit_signal as exitSignal
-                FROM runs ORDER BY COALESCE(start_ts, end_ts) DESC LIMIT ?
+                       exit_code as exitCode, exit_signal as exitSignal, outcome
+                FROM runs WHERE ${filter} ORDER BY COALESCE(start_ts, end_ts) DESC LIMIT ? OFFSET ?
             `),
-      // Unified terminal-state closer used whenever we're ending a run
-      // without the bot's own authoritative RUN-END data (crash/stop/
-      // interrupt/auto-close) - stats are derived from account_history
-      // instead, see _closeRunningRun().
-      closeRunFull: this.db.prepare(`
+      // The single terminal-state writer for a 'running' row. RUN-END passes
+      // the bot's own totals; every other path (crash/stop/interrupt/
+      // auto-close) derives them from account_history, see _closeRunningRun().
+      // exit_code/exit_signal are NULL when the exit wasn't observed - never
+      // a guessed 0.
+      closeRunFull: prepare(`
                 UPDATE runs SET status = ?, end_ts = ?, accounts_processed = ?,
                     total_gained = ?, old_total = ?, new_total = ?, runtime_min = ?,
-                    exit_code = ?, exit_signal = ?
-                WHERE id = ?
+                    exit_code = ?, exit_signal = ?, outcome = ?
+                WHERE ${filter} AND id = ?
             `),
-      orphanedRunningAccounts: this.db.prepare(
-        "SELECT email FROM accounts WHERE status = 'running' AND last_start_at >= ?",
+      markRunStopped: prepare(`
+                UPDATE runs SET status = 'stopped', exit_code = ?, exit_signal = ?,
+                    outcome = COALESCE(?, outcome)
+                WHERE ${filter} AND id = ?
+            `),
+        markRunInterrupted: prepare(`
+            UPDATE runs SET status = 'interrupted', exit_code = ?,
+              exit_signal = ?, outcome = 'interrupted'
+            WHERE ${filter} AND id = ?
+          `),
+      // Fills in what the process exit/controller reported for a run RUN-END
+      // already closed. A NULL never erases a value we already have.
+      setRunExit: prepare(`
+                UPDATE runs SET outcome = COALESCE(?, outcome),
+                    exit_code = COALESCE(?, exit_code),
+                    exit_signal = COALESCE(?, exit_signal)
+                WHERE ${filter} AND id = ?
+            `),
+      updateStoppedRunEnd: prepare(`
+                UPDATE runs SET end_ts = ?, accounts_processed = ?, total_gained = ?,
+                    old_total = ?, new_total = ?, runtime_min = ?
+                WHERE ${filter} AND id = ? AND status = 'stopped'
+            `),
+      orphanedRunningAccounts: prepare(
+        `SELECT email FROM accounts WHERE ${filter} AND status = 'running' AND last_start_at >= ?`,
       ),
-      markAccountInterrupted: this.db.prepare(`
-                UPDATE accounts SET status = 'error', last_end_at = ?, last_error = ?
-                WHERE email = ? AND status = 'running'
+      markAccountInterrupted: prepare(`
+            UPDATE accounts SET status = ?, last_end_at = ?, last_error = ?, last_outcome = ?
+                WHERE ${filter} AND email = ? AND status = 'running'
             `),
       // RUN-END is authoritative proof that the overall run completed.
       // An account still marked 'running' at this point did not emit its own
       // ACCOUNT-END/ACCOUNT-ERROR, but it must not remain 'running' forever.
       // Keep the diagnostic in last_error so the missing worker result is
       // visible without incorrectly classifying the completed run as an error.
-      markAccountCompletedWithoutResult: this.db.prepare(`
-                UPDATE accounts SET status = 'success', last_end_at = ?, last_error = ?
-                WHERE email = ? AND status = 'running'
+      markAccountCompletedWithoutResult: prepare(`
+                UPDATE accounts SET status = 'success', last_end_at = ?, last_error = ?, last_outcome = NULL
+                WHERE ${filter} AND email = ? AND status = 'running'
             `),
-      allHistories: this.db.prepare(`
+      allHistories: prepare(`
                 SELECT email, ts, points, gained, duration_sec as durationSec
                 FROM account_history
+                WHERE ${filter}
                 ORDER BY email ASC, ts ASC
             `),
-      allHistoriesSince: this.db.prepare(`
+      allHistoriesSince: prepare(`
                 SELECT email, ts, points, gained, duration_sec as durationSec
                 FROM account_history
-                WHERE ts >= ?
+                WHERE ${filter} AND ts >= ?
                 ORDER BY email ASC, ts ASC
             `),
 
-      insertActivity: this.db.prepare(`
-                INSERT INTO activity (ts, level, title, kind, user_name, platform, email, message, raw)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      insertActivity: prepare(`
+                INSERT INTO activity (${serverColumn}ts, level, title, kind, user_name, platform, email, message, raw)
+                VALUES (${serverValue}?, ?, ?, ?, ?, ?, ?, ?, ?)
             `),
-      recentActivity: this.db.prepare(`
-                SELECT ts, level, title, kind, user_name as userName, platform, email, message, raw
-                FROM activity ORDER BY id DESC LIMIT ?
+      recentActivity: prepare(`
+                SELECT id, ts, level, title, kind, user_name as userName, platform, email, message, raw
+                FROM activity WHERE ${filter} ORDER BY id DESC LIMIT ?
             `),
-      countActivity: this.db.prepare("SELECT COUNT(*) as n FROM activity"),
-      pruneActivity: this.db.prepare(`
-                DELETE FROM activity WHERE id IN (
-                    SELECT id FROM activity ORDER BY id ASC LIMIT ?
+      countActivity: prepare(`SELECT COUNT(*) as n FROM activity WHERE ${filter}`),
+      pruneActivity: prepare(`
+                DELETE FROM activity WHERE ${filter} AND id IN (
+                    SELECT id FROM activity WHERE ${filter} ORDER BY id ASC LIMIT ?
                 )
             `),
     };
+  }
+
+  // Within a run the latest line wins. Across runs of the same day a
+  // completed activity is never downgraded, and its points accumulate.
+  _recordActivityResult(event) {
+    const title = event.title || "";
+    const runStart = this.stmts.getAccountStart.get(event.email)?.startAt ?? null;
+    const prev = this.stmts.getActivityResult.get(event.email, event.activity, title);
+    let status = event.activityStatus;
+    let points = event.pointsGained;
+    if (prev && prev.runStart !== runStart && prev.status === "completed") {
+      if (status === "completed") {
+        points = prev.pointsGained == null && points == null
+          ? null
+          : (prev.pointsGained ?? 0) + (points ?? 0);
+      } else {
+        status = "completed";
+        points = prev.pointsGained;
+      }
+    }
+    this.stmts.upsertActivityResult.run(
+      event.email,
+      event.activity,
+      title,
+      status,
+      points,
+      event.reason,
+      event.ts,
+      runStart,
+    );
   }
 
   _readMeta(key) {
@@ -387,6 +588,20 @@ class Store {
     return this._pendingDelay;
   }
 
+  // The wrapper's optional randomized pre-run sleep. Dropped once it has
+  // elapsed (with slack for log lag) so a missed "Starting script..." line
+  // can't leave it showing forever.
+  get pendingSleep() {
+    const s = this._pendingSleep;
+    if (!s) return null;
+    const endMs = Date.parse(s.sinceTs) + s.seconds * 1000;
+    if (Number.isFinite(endMs) && Date.now() > endMs + SLEEP_EXPIRY_SLACK_MS) {
+      this._pendingSleep = null;
+      return null;
+    }
+    return s;
+  }
+
   _resetCompletionEvidence() {
     this._workersExitedCleanly = false;
     this._workersExitedAt = null;
@@ -395,6 +610,14 @@ class Store {
     this._successfulWrapperCompletion = false;
     this._successfulWrapperCompletionAt = null;
     this._wrapperFailureSeen = false;
+
+    // run_daily.sh released its lock while the run was still open - see the
+    // wrapper-lock-released case in apply() for why that is only recorded.
+    this._lockReleasedAt = null;
+
+    // The Control API reported (on the exit event) that it saw RUN-END.
+    this._apiSawSummary = false;
+    this._pendingExit = null;
   }
 
   // Successful completion requires BOTH:
@@ -419,43 +642,9 @@ class Store {
       eventTs ||
       new Date().toISOString();
 
-    const totals = this.stmts.sumHistorySince.get(running.startTs);
-    const resolved = this.stmts.accountsResolvedSince.get(running.startTs);
-    const gained = totals.gained || 0;
-    const newTotal = totals.points || 0;
-    const oldTotal = newTotal - gained;
-    const runtimeMin = Number(
-      ((Date.parse(endTs) - Date.parse(running.startTs)) / 60000).toFixed(1),
-    );
-
-    this.stmts.closeRunFull.run(
-      "done",
-      endTs,
-      resolved.n || 0,
-      gained,
-      oldTotal,
-      newTotal,
-      runtimeMin,
-      0,
-      null,
-      running.id,
-    );
-
-    // The overall process completed successfully, so any account still
-    // marked 'running' failed to emit its own terminal event. Mark it
-    // success (not error) since the run itself succeeded - keep the
-    // diagnostic in last_error so the missing per-account result stays
-    // visible.
-    for (const row of this.stmts.orphanedRunningAccounts.all(running.startTs)) {
-      this.stmts.markAccountCompletedWithoutResult.run(
-        endTs,
-        "Run completed successfully, but this account's own result was never logged (its worker likely failed silently).",
-        row.email,
-      );
-    }
-
-    this._pendingDelay = null;
-    this._resetCompletionEvidence();
+    // Clean worker exits + a successful wrapper are real evidence of exit
+    // code 0, unlike the other derived closes where the exit is unknown.
+    this._closeRunningRun(running, "done", endTs, { code: 0 });
     return true;
   }
 
@@ -494,9 +683,16 @@ class Store {
     const running = this.stmts.findRunningRun.get();
     if (!running) return;
 
-    const lastActivity = this.stmts.lastActivitySince.get(running.startTs);
-    const lastTs = (lastActivity && lastActivity.ts) || running.startTs;
-    const ageMs = Date.now() - Date.parse(lastTs);
+    // _lastTs is the newest line of ANY kind we accepted (including
+    // informational search progress that never reaches the activity table),
+    // so it alone says when the run last did something. Silence from before
+    // this process booted doesn't count against the run.
+    const lastTs = Math.max(
+      this._lastTs ? Date.parse(this._lastTs) : 0,
+      Date.parse(running.startTs),
+      this._bootMs,
+    );
+    const ageMs = Date.now() - lastTs;
     if (!Number.isFinite(ageMs) || ageMs < RUN_NO_ACTIVITY_STALE_MS) return;
 
     const pendingApproval = this.stmts.lastLoginPromptKindSince.get(running.startTs);
@@ -517,10 +713,22 @@ class Store {
       event.message || null,
       event.raw || null,
     );
-    const { n } = this.stmts.countActivity.get();
-    if (n > MAX_ACTIVITY_ROWS) {
-      this.stmts.pruneActivity.run(n - MAX_ACTIVITY_ROWS);
+    this._activityCount += 1;
+    if (this._activityCount > MAX_ACTIVITY_ROWS + ACTIVITY_PRUNE_SLACK) {
+      this.stmts.pruneActivity.run(this._activityCount - MAX_ACTIVITY_ROWS);
+      this._activityCount = MAX_ACTIVITY_ROWS;
     }
+  }
+
+  // The lastTs cursor is what makes SSE replay idempotent after a restart.
+  // Any line that changes state persists it immediately; the ~95% of lines
+  // that change nothing only mark it dirty, and the watchdog tick (or
+  // close()) flushes it. Losing a few of those on a crash is harmless: they
+  // are re-fed on replay and ignored again.
+  _flushLastTs() {
+    if (!this._lastTsDirty) return;
+    this._writeMeta("lastTs", this._lastTs);
+    this._lastTsDirty = false;
   }
 
   apply(event) {
@@ -530,7 +738,6 @@ class Store {
       return false;
     }
     this._lastTs = event.ts;
-    this._writeMeta("lastTs", event.ts);
 
     let changed = true;
 
@@ -545,27 +752,75 @@ class Store {
           event.geoLocale || null,
           event.ts,
         );
+        this.stmts.clearStaleActivities.run(event.email, startOfLocalDay(event.ts));
         this._pushActivity(event);
         break;
       }
+      case "earnable": {
+        // Only fields the line actually reports are replaced (app points arrive separately).
+        let current = {};
+        try {
+          current = JSON.parse(this.stmts.getEarnable.get(event.email)?.value || "{}");
+        } catch { /* start fresh */ }
+        for (const key of ["mobile", "browser", "app"]) {
+          if (key in event) current[key] = event[key];
+        }
+        this.stmts.setEarnable.run(JSON.stringify(current), event.email);
+        break;
+      }
+      case "activity-result": {
+        this._recordActivityResult(event);
+        // Unconfirmed results used to reach the feed as generic warnings.
+        if (event.level === "warn" || event.level === "error") this._pushActivity(event);
+        break;
+      }
       case "account-end": {
+        const outcome = event.accountStatus;
+        const known = Object.hasOwn(ACCOUNT_STATUS_BY_OUTCOME, outcome);
+        const accountStatus = known ? ACCOUNT_STATUS_BY_OUTCOME[outcome] : "success";
+        // last_error carries the reason for anything that isn't a clean
+        // completion. For a partial account that is the list of incomplete
+        // features (not an error - status stays "success"); for failed/
+        // cancelled it is the failure itself.
+        const error =
+          outcome === "completed"
+            ? null
+            : event.error ||
+              (known ? null : `Account finished with unrecognised status=${outcome}`);
+        // A failed account can report placeholder numbers (a dead cluster
+        // worker logs balance 0 and duration 0). Treat those as unknown
+        // rather than as real values.
+        const placeholder = event.gained == null && event.newPoints === 0;
         this.stmts.upsertAccountEnd.run(
           event.email,
-          event.userName || null,
+          event.accountName || null,
+          accountStatus,
           event.ts,
           event.gained,
-          event.newPoints,
-          event.durationSec,
+          placeholder ? null : event.newPoints,
+          placeholder && event.durationSec === 0 ? null : event.durationSec,
+          error,
+          outcome,
         );
-        this.stmts.insertHistory.run(
-          event.email,
-          event.ts,
-          event.newPoints,
-          event.gained,
-          event.durationSec,
-        );
+        if (event.activityCounts) {
+          this.stmts.setActivityCounts.run(
+            JSON.stringify(event.activityCounts),
+            event.email,
+          );
+        }
+        // What remained earnable at the start of the run is stale once it ends.
+        this.stmts.setEarnable.run(null, event.email);
+        if (event.gained != null) {
+          this.stmts.insertHistory.run(
+            event.email,
+            event.ts,
+            event.newPoints,
+            event.gained,
+            event.durationSec,
+          );
+        }
         this._pushActivity(event);
-        this._scheduleAutoCloseCheck();
+        this._scheduleSettleCheck();
         break;
       }
       case "account-error": {
@@ -573,7 +828,7 @@ class Store {
           this.stmts.upsertAccountError.run(event.email, event.ts, event.error);
         }
         this._pushActivity(event);
-        this._scheduleAutoCloseCheck();
+        this._scheduleSettleCheck();
         break;
       }
       case "account-delay": {
@@ -589,7 +844,7 @@ class Store {
         this.stmts.upsertStreakProtection.run(
           event.email,
           event.userName || null,
-          event.enabled ? 1 : 0,
+          event.enabled == null ? null : event.enabled ? 1 : 0,
           event.remainingDays,
           event.streakCounter,
           event.ts,
@@ -623,6 +878,8 @@ class Store {
         // before its roster ever filled (e.g. crashed after account 1 of
         // 3) - nothing will ever complete that roster, so fall back to a
         // generous time backstop just for that case.
+        this._recentRunEnd = null;
+        this._pendingSleep = null;
         this._resetCompletionEvidence();
 
         const alreadyRunning = this.stmts.findRunningRun.get();
@@ -703,6 +960,11 @@ class Store {
         break;
       }
       case "wrapper-script-completed": {
+        if (this._wrapperSkipped) {
+          // The skipped wrapper reports success without having run anything.
+          this._pushActivity(event);
+          break;
+        }
         // "Script completed successfully (via API)." is an explicit,
         // unambiguous positive completion signal.
         this._successfulWrapperCompletion = true;
@@ -717,7 +979,7 @@ class Store {
         // including right after "ERROR: Script failed!". Only count it as
         // completion evidence if no failure has been seen yet this run, so
         // it can't silently resurrect a run we already know failed.
-        if (!this._wrapperFailureSeen) {
+        if (!this._wrapperFailureSeen && !this._wrapperSkipped) {
           this._successfulWrapperCompletion = true;
           this._successfulWrapperCompletionAt = event.ts;
           this._tryCloseFromSuccessfulProcessCompletion(event.ts);
@@ -736,33 +998,54 @@ class Store {
         break;
       }
       case "wrapper-lock-acquired": {
+        this._wrapperSkipped = false;
         this._pushActivity({
           ...event,
           message: `Cron run starting (lock acquired, PID ${event.pid})`,
         });
         break;
       }
+      case "wrapper-run-skipped": {
+        this._wrapperSkipped = true;
+        this._pendingSleep = null;
+        this._pushActivity(event);
+        break;
+      }
+      case "wrapper-sleep": {
+        this._pendingSleep = { seconds: event.seconds, sinceTs: event.ts };
+        this._pushActivity({
+          ...event,
+          message: `Run delayed: sleeping ${event.seconds}s before starting`,
+        });
+        break;
+      }
+      case "wrapper-starting": {
+        this._pendingSleep = null;
+        break;
+      }
       case "wrapper-lock-released": {
+        this._pendingSleep = null;
         // Fires via run_daily.sh's bash EXIT trap, including after a
         // crash/kill - so by itself it's never proof of success. If worker +
         // wrapper evidence already proves a clean completion, this may be
-        // the event that finally closes the run (e.g. if it arrived before
-        // RUN-END for some reason). Otherwise, if a run is still marked
-        // 'running' by the time this shows up, that's proof nothing else is
-        // coming for it and it's genuinely abnormal - close it out rather
-        // than leaving a permanent ghost. This only covers wrapper-invoked
-        // runs (cron/RUN_ON_START); a run started directly via the
-        // dashboard/API still relies on closeRunOnExit for that case.
+        // the event that finally closes the run.
+        //
+        // It must NOT close an unfinished run on the spot, though: when the
+        // container is stopped, the wrapper's trap logs this about a second
+        // BEFORE the bot's own shutdown lines (account results, RUN-END, the
+        // controller's "Run cancelled"). Closing here split one run into an
+        // "interrupted" row plus an orphan row from the RUN-END that followed.
+        // So only remember it and re-check after a grace period: if the run is
+        // still open by then, nothing else is coming for it.
         const closedSuccessfully = this._tryCloseFromSuccessfulProcessCompletion(
           event.ts,
         );
 
-        if (!closedSuccessfully) {
-          const stillRunning = this.stmts.findRunningRun.get();
-          if (stillRunning) {
-            this._closeRunningRun(stillRunning, "interrupted", event.ts);
-          }
+        if (!closedSuccessfully && this.stmts.findRunningRun.get() && !this._wrapperSkipped) {
+          this._lockReleasedAt = event.ts;
+          this._scheduleSettleCheck();
         }
+        this._wrapperSkipped = false;
 
         if (event.pid) {
           this._pushActivity({
@@ -776,12 +1059,38 @@ class Store {
       }
       case "run-end": {
         this._pendingDelay = null;
+        const recentStop = this._recentRunEnd;
+        const stopGapMs = recentStop
+          ? Math.abs(Date.parse(event.ts) - Date.parse(recentStop.ts))
+          : Infinity;
+        if (
+          recentStop?.status === "stopped" &&
+          Number.isFinite(stopGapMs) &&
+          stopGapMs <= AUTO_CLOSE_GRACE_MS
+        ) {
+          this.stmts.updateStoppedRunEnd.run(
+            event.ts,
+            event.accountsProcessed,
+            event.totalGained,
+            event.oldTotal,
+            event.newTotal,
+            event.runtimeMin,
+            recentStop.id,
+          );
+          recentStop.ts = event.ts;
+          this._pendingDelay = null;
+          this._resetCompletionEvidence();
+          this._pushActivity(event);
+          break;
+        }
         const running = this.stmts.findRunningRun.get();
         if (running) {
-          // RUN-END only ever gets logged by the app itself, so we know the
-          // process didn't crash or get signaled - use closeRunFull (not
-          // closeRun) so exit_code/exit_signal stay consistent with the
-          // other closing paths.
+          // RUN-END means the script emitted its final account summary.
+          // Feature-level partial status still means the run completed, so
+          // the row is "done" and the script's own word (status=partial) is
+          // kept as its outcome. The process exit isn't known yet - a later
+          // exit/controller event fills it in (see closeRunOnExit) - so
+          // exit_code stays NULL here instead of a guessed 0.
           this.stmts.closeRunFull.run(
             "done",
             event.ts,
@@ -790,23 +1099,15 @@ class Store {
             event.oldTotal,
             event.newTotal,
             event.runtimeMin,
-            0,
             null,
+            null,
+            event.terminalStatus,
             running.id,
           );
           // RUN-END firing is proof the run is genuinely over - any account
-          // still marked 'running' from it never got its own ACCOUNT-END or
-          // ACCOUNT-ERROR (worker died silently), and would otherwise stay
-          // stuck 'running' forever. Since this is a successfully completed
-          // overall run, finalize those accounts as success while retaining
-          // the diagnostic that their individual result was missing.
-          for (const row of this.stmts.orphanedRunningAccounts.all(running.startTs)) {
-            this.stmts.markAccountCompletedWithoutResult.run(
-              event.ts,
-              "Run completed, but this account's own result was never logged (its worker likely failed silently).",
-              row.email,
-            );
-          }
+          // still marked 'running' from it never got its own result line.
+          this._finalizeOrphanAccounts(running.startTs, "done", event.ts);
+          this._recentRunEnd = { id: running.id, ts: event.ts, status: "done" };
         } else {
           this.stmts.insertOrphanRunEnd.run(
             event.ts,
@@ -816,9 +1117,27 @@ class Store {
             event.oldTotal,
             event.newTotal,
             event.runtimeMin,
+            event.terminalStatus,
           );
+          this._recentRunEnd = { id: event.ts, ts: event.ts, status: "done" };
         }
         this._resetCompletionEvidence();
+        this._pushActivity(event);
+        break;
+      }
+      case "controller-outcome": {
+        // The Control API's verdict on the run it launched. Same handling as
+        // a /status exit event, except that being part of the ordered log
+        // stream (right after RUN-END) it is final - see closeRunOnExit.
+        this.closeRunOnExit(
+          {
+            status: event.outcome,
+            code: event.code,
+            signal: event.signal,
+            at: event.ts,
+          },
+          { fromLog: true },
+        );
         this._pushActivity(event);
         break;
       }
@@ -842,36 +1161,119 @@ class Store {
         changed = false;
     }
 
+    if (changed) {
+      this._writeMeta("lastTs", this._lastTs);
+      this._lastTsDirty = false;
+    } else {
+      this._lastTsDirty = true;
+    }
     return changed;
   }
 
-  // Defers the stale-running-run check rather than running it inline: the
-  // bot's own RUN-END normally follows within ~1s of the last account, so
-  // firing immediately would race it and risk closing the run ourselves
-  // right before the real RUN-END arrives, which would then find no
-  // 'running' row and create a duplicate orphan instead of just updating
-  // this one. Rescheduling on every account-end/error also means the timer
-  // only ever fires AUTO_CLOSE_GRACE_MS after the LAST one in a batch.
-  _scheduleAutoCloseCheck() {
-    if (this._autoCloseTimer) clearTimeout(this._autoCloseTimer);
-    this._autoCloseTimer = setTimeout(() => {
-      this._autoCloseTimer = null;
+  // Defers "should this still-open run be closed?" rather than answering it
+  // inline: the bot's RUN-END (and the controller's outcome line) normally
+  // follow within ~1s of the last account result / the wrapper's lock
+  // release, so deciding immediately would race them - closing the row
+  // ourselves right before the real RUN-END arrives, which would then find no
+  // 'running' row and create a duplicate orphan. Every account result and
+  // lock release reschedules the timer, so it only fires AUTO_CLOSE_GRACE_MS
+  // after the LAST of them.
+  _scheduleSettleCheck() {
+    if (this._settleTimer) clearTimeout(this._settleTimer);
+    this._settleTimer = setTimeout(() => {
+      this._settleTimer = null;
       try {
-        this._tryAutoCloseStaleRun();
+        this._settleOpenRun();
       } catch {
         /* best-effort safety net - a miss here just leaves the row as-is */
       }
     }, AUTO_CLOSE_GRACE_MS);
-    if (this._autoCloseTimer.unref) this._autoCloseTimer.unref();
+    if (this._settleTimer.unref) this._settleTimer.unref();
   }
 
-  // Shared terminal-state closer for any 'running' row being ended without
-  // the bot's own authoritative RUN-END line (auto-close/crash/stop/
-  // interrupt) - derives accountsProcessed/gained/totals from
-  // account_history instead, and demotes any account this run left stuck at
-  // 'running' to 'error', since nothing else is coming for it once the run
-  // itself is closed.
-  _closeRunningRun(running, status, endTs, { code = null, signal = null } = {}) {
+  // True once every account the run declared has an ACCOUNT-END/ACCOUNT-ERROR.
+  _rosterResolved(running) {
+    if (!running.totalAccounts) return false;
+    const resolved = this.stmts.accountsResolvedSince.get(running.startTs);
+    return resolved.n >= running.totalAccounts;
+  }
+
+  // Safety net for a run whose RUN-END never arrived (e.g. the bot-side
+  // clustering bug where a worker's exit is never observed, so 'activeWorkers'
+  // never reaches 0 and RUN-END is never logged even though every account
+  // finished; or a crash that skipped it entirely).
+  //  - the Control API confirmed it saw RUN-END, or every declared account
+  //    resolved -> the run did finish: close as done, deriving its totals
+  //    from account_history.
+  //  - otherwise, if the wrapper already released its lock a grace period ago,
+  //    nothing else is coming: close as interrupted.
+  _settleOpenRun() {
+    const running = this.stmts.findRunningRun.get();
+    if (!running) return;
+
+    const pending = this._pendingExit;
+    if (!this._apiSawSummary && pending?.died) {
+      // The controller said "partial" with no RUN-END, and the API never
+      // confirmed one within the grace period: the script died.
+      this._closeRunningRun(running, "crashed", pending.at, {
+        code: pending.code,
+        signal: pending.signal,
+        outcome: pending.outcome,
+      });
+    } else if (this._apiSawSummary || this._rosterResolved(running)) {
+      // Either the Control API confirmed the script's final summary (so the
+      // run finished even if neither RUN-END nor the controller line reached
+      // us), or every declared account reported: it finished.
+      const resolved = this.stmts.accountsResolvedSince.get(running.startTs);
+      const exit = this._pendingExit;
+      this._closeRunningRun(
+        running,
+        "done",
+        exit?.at || resolved.lastTs || new Date().toISOString(),
+        { code: exit?.code ?? null, outcome: exit?.outcome ?? null },
+      );
+    } else if (this._lockReleasedAt) {
+      this._closeRunningRun(running, "interrupted", this._lockReleasedAt);
+    }
+  }
+
+  // Accounts this run left marked 'running' never logged a result of their
+  // own, and must not stay 'running' forever. How they're finalized depends on
+  // how the run ended: a completed run didn't fail because of them (success,
+  // with the diagnostic kept in last_error), a stopped run stopped them, and
+  // anything else counts against them.
+  _finalizeOrphanAccounts(startTs, runStatus, endTs) {
+    for (const { email } of this.stmts.orphanedRunningAccounts.all(startTs)) {
+      if (runStatus === "done") {
+        this.stmts.markAccountCompletedWithoutResult.run(
+          endTs,
+          "Run completed, but this account's own result was never logged (its worker likely failed silently).",
+          email,
+        );
+      } else {
+        const stopped = runStatus === "stopped";
+        this.stmts.markAccountInterrupted.run(
+          stopped ? "stopped" : "error",
+          endTs,
+          `Run ${runStatus} before this account finished`,
+          stopped ? "cancelled" : "failed",
+          email,
+        );
+      }
+    }
+  }
+
+  // The one terminal-state closer for a 'running' row ended without RUN-END's
+  // own totals (auto-close/crash/stop/interrupt/derived done): derives
+  // accountsProcessed/gained/totals from account_history and finalizes the
+  // accounts the run left 'running'. `code`/`signal` stay NULL unless the
+  // exit was actually observed.
+  _closeRunningRun(
+    running,
+    status,
+    endTs,
+    { code = null, signal = null, outcome = null } = {},
+  ) {
     this._pendingDelay = null;
     const totals = this.stmts.sumHistorySince.get(running.startTs);
     const resolved = this.stmts.accountsResolvedSince.get(running.startTs);
@@ -892,63 +1294,145 @@ class Store {
       runtimeMin,
       code,
       signal,
+      outcome,
       running.id,
     );
 
-    for (const row of this.stmts.orphanedRunningAccounts.all(running.startTs)) {
-      this.stmts.markAccountInterrupted.run(
-        endTs,
-        `Run ${status} before this account finished`,
-        row.email,
-      );
-    }
-
+    this._finalizeOrphanAccounts(running.startTs, status, endTs);
     this._resetCompletionEvidence();
   }
 
-  // Safety net for the bot-side clustering bug where a worker's exit is
-  // never observed by its primary, so 'activeWorkers' never reaches 0 and
-  // RUN-END is never logged even though every account actually finished.
-  // Once every account the run declared (total_accounts) has resolved
-  // (ACCOUNT-END or ACCOUNT-ERROR) since it started, treat the run as done
-  // and derive its totals from account_history instead of waiting forever.
-  _tryAutoCloseStaleRun() {
-    const running = this.stmts.findRunningRun.get();
-    if (!running || !running.totalAccounts) return;
-
-    const resolved = this.stmts.accountsResolvedSince.get(running.startTs);
-    if (!resolved || resolved.n < running.totalAccounts) return;
-
-    this._closeRunningRun(running, "done", resolved.lastTs || new Date().toISOString());
-  }
-
-  closeRunOnExit(exit) {
-    const running = this.stmts.findRunningRun.get();
-    if (!running) return false;
+  /**
+   * Records how a run's process ended. Fed from two sources that describe the
+   * same event: the Control API's /status exit (`lastExit`, via server.js) and,
+   * on v5, its CONTROLLER log line (`fromLog`).
+   *
+   * `exit` is { code, signal, at, status } where `status` is the Control API's
+   * own verdict (completed | partial | failed | cancelled) - absent on v4,
+   * where the outcome is inferred from code/signal alone.
+   *
+   * Both sources may arrive in either order relative to RUN-END and to each
+   * other, so every branch is idempotent. Only the log line is ordered
+   * relative to RUN-END (it always follows it), so only it may conclude that
+   * RUN-END is never coming.
+   */
+  closeRunOnExit(exit, { fromLog = false, summarySeen = false } = {}) {
+    // `summarySeen`: the Control API says RUN-END was logged. It reads the log
+    // itself, so this holds even when this dashboard missed the line.
+    if (summarySeen) this._apiSawSummary = true;
     const code = exit?.code ?? null;
     const signal = exit?.signal ?? null;
+    const outcome = RUN_OUTCOMES.has(exit?.status) ? exit.status : null;
+    const exitAt = exit?.at || new Date().toISOString();
+    // An explicit "failed" verdict always wins; otherwise only a recognized
+    // stop signal / stop exit code counts as an intentional stop.
+    const stopped =
+      outcome === "cancelled" ||
+      (outcome !== "failed" &&
+        (STOP_SIGNALS.has(signal) || Object.hasOwn(STOP_SIGNAL_BY_CODE, code)));
+    const stopSignal = (STOP_SIGNALS.has(signal) ? signal : null) || STOP_SIGNAL_BY_CODE[code] || null;
 
-    // A clean exit (code 0, no signal) almost always means the app already
-    // logged its own RUN-END line, which the "run-end" event handler above
-    // closes with the real accounts/points data. Racing ahead here would
-    // stamp this row 'done' with everything NULL, then force run-end into
-    // creating a second, orphaned row once it can't find this one anymore -
-    // exactly the empty "Done -/N" duplicates this was producing. Only step
-    // in for crashes/kills, where no RUN-END line is ever coming.
-    if (!signal && code === 0) return false;
+    // RUN-END already closed the row: just add what the exit tells us.
+    const recent = this._recentRunEnd;
+    if (recent?.status === "done") {
+      const gapMs = Math.abs(Date.parse(exitAt) - Date.parse(recent.ts));
+      if (Number.isFinite(gapMs) && gapMs <= AUTO_CLOSE_GRACE_MS) {
+        if (outcome === "interrupted") {
+          this.stmts.markRunInterrupted.run(code, signal, recent.id);
+          recent.status = "interrupted";
+          recent.ts = exitAt;
+        } else if (stopped) {
+          // RUN-END reads status=partial even for a cancelled run, so the
+          // exit is what turns "done" into "stopped".
+          this.stmts.markRunStopped.run(code, stopSignal, outcome, recent.id);
+          recent.status = "stopped";
+          recent.ts = exitAt;
+        } else {
+          this.stmts.setRunExit.run(outcome, code, signal, recent.id);
+        }
+        return true;
+      }
+    }
 
-    // This path comes from the Control API directly observing its own child
-    // process exit, so (unlike the "interrupted" paths above) we have real
-    // evidence here: a signal means something intentionally stopped it
-    // (stopped), while a bare non-zero code with no signal means the app
-    // exited on its own with a failure (crashed).
-    const status = signal ? "stopped" : "crashed";
-    this._closeRunningRun(
-      running,
-      status,
-      exit?.at || new Date().toISOString(),
-      { code, signal },
-    );
+    const running = this.stmts.findRunningRun.get();
+    if (!running) return false;
+
+    if (stopped) {
+      this._closeRunningRun(running, "stopped", exitAt, {
+        code,
+        signal: stopSignal,
+        outcome,
+      });
+      this._recentRunEnd = { id: running.id, ts: exitAt, status: "stopped" };
+      return true;
+    }
+
+    if (outcome === "interrupted") {
+      this._closeRunningRun(running, "interrupted", exitAt, {
+        code,
+        signal,
+        outcome,
+      });
+      return true;
+    }
+
+    // A completed-with-partial-features run exits non-zero, and the exit
+    // event can reach us just before the final RUN-END. Whenever the run
+    // plausibly finished (every account resolved, or a clean exit) leave the
+    // row for RUN-END instead of misreading a normal exit as a crash or
+    // racing ahead and stamping the row 'done' with every total NULL - which
+    // forces RUN-END into creating a second, empty row. Only the ordered log
+    // line can say RUN-END is not coming.
+    // The exception is a v5 "partial" verdict reaching us through the log
+    // while the row is still open: RUN-END always precedes that line, so it
+    // means the script died before its final summary (even if every account
+    // had already reported) and must not be recorded as a finished run.
+    // Unless the Control API says it did see RUN-END, in which case the
+    // script finished and only our own copy of the line is missing.
+    //
+    // That verdict can't be final yet, though: the controller line is logged
+    // BEFORE the /status exit event that carries the API's RUN-END evidence,
+    // so when the dashboard has missed RUN-END the line arrives first. Defer
+    // the decision for the grace period; the exit event (or the settle check)
+    // then resolves it.
+    const diedBeforeSummary =
+      fromLog && outcome === "partial" && !this._apiSawSummary;
+    if (diedBeforeSummary) {
+      this._pendingExit = { code, signal, outcome, at: exitAt, died: true };
+      this._scheduleSettleCheck();
+      return false;
+    }
+    // The exit event, arriving after such a deferred verdict, saying the API
+    // never saw RUN-END either: nothing is coming, so it is a crash now.
+    const apiDenied = !fromLog && this._pendingExit?.died && !summarySeen;
+    const finished =
+      !apiDenied &&
+      outcome !== "failed" &&
+      (this._rosterResolved(running) ||
+        (outcome === "partial" && this._apiSawSummary) ||
+        outcome === "completed" ||
+        (outcome == null && !signal && code === 0));
+    if (finished) {
+      if (!fromLog) {
+        // Wait for RUN-END / the controller line - but if the API already
+        // confirmed the summary, don't depend on either arriving: remember the
+        // exit and let the settle check close the row if they never do.
+        if (this._apiSawSummary) {
+          this._pendingExit = { code, outcome, at: exitAt };
+          this._scheduleSettleCheck();
+        }
+        return false;
+      }
+      this._closeRunningRun(running, "done", exitAt, { code, outcome });
+      this._recentRunEnd = { id: running.id, ts: exitAt, status: "done" };
+      return true;
+    }
+
+    // Reaching here means the process exited non-zero (or the controller said
+    // "failed") before the run's accounts were all accounted for: this path
+    // comes from directly observing the exit, so unlike the "interrupted"
+    // paths we have real evidence it crashed.
+    this._closeRunningRun(running, "crashed", exitAt, { code, signal, outcome });
     return true;
   }
 
@@ -993,8 +1477,24 @@ class Store {
     return this.stmts.allAccounts.all();
   }
 
-  snapshotRuns(limit = 30) {
-    return this.stmts.recentRuns.all(limit);
+  // email -> today's activity results (merged across the day's runs).
+  accountActivities() {
+    const byEmail = {};
+    for (const row of this.stmts.allActivityResults.all()) {
+      (byEmail[row.email] ||= []).push({
+        activity: row.activity,
+        title: row.title,
+        status: row.status,
+        pointsGained: row.pointsGained,
+        pointsKnown: row.pointsGained != null,
+        reason: row.reason,
+      });
+    }
+    return byEmail;
+  }
+
+  snapshotRuns(limit = 30, offset = 0) {
+    return this.stmts.recentRuns.all(limit, offset);
   }
 
   allAccountHistories({ since = null } = {}) {
@@ -1030,6 +1530,7 @@ class Store {
     this.db.exec("BEGIN");
     try {
       this.stmts.deleteAccountRow.run(email);
+      this.stmts.clearAccountActivities.run(email);
       this.stmts.deleteAccountHistory.run(email);
       this.stmts.deleteAccountActivity.run(email);
       this.db.exec("COMMIT");
@@ -1043,11 +1544,14 @@ class Store {
     this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
   }
 
-  close() {
-    if (this._autoCloseTimer) clearTimeout(this._autoCloseTimer);
+  close({ keepDatabase = false } = {}) {
+    if (this._settleTimer) clearTimeout(this._settleTimer);
     if (this._zeroStartWatchdog) clearInterval(this._zeroStartWatchdog);
-    this.saveNow();
-    this.db.close();
+    this._flushLastTs();
+    if (this._ownsDb && !keepDatabase) {
+      this.saveNow();
+      this.db.close();
+    }
   }
 }
 

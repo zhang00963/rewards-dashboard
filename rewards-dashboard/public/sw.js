@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rewards-dashboard-pwa-v7'
+const CACHE_NAME = 'rewards-dashboard-pwa-v19'
 const ASSETS = [
   '/',
   '/index.html',
@@ -7,7 +7,10 @@ const ASSETS = [
   '/i18n.js',
   '/locales.js',
   '/manifest.json',
-  '/icon.png'
+  '/i18n.js',
+  '/locales.js',
+  '/icon.png',
+  'https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css'
 ]
 
 self.addEventListener('install', event => {
