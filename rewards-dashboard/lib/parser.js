@@ -17,8 +17,12 @@ const ACCOUNT_END_RE =
 // Newer script builds keep the structured event titles but localize the
 // message labels. Accept both formats so existing dashboard databases and
 // mixed-version bot logs continue to work.
+// 4.3.6 keeps the ACCOUNT-END title but picks the label at runtime - "账户完成"
+// when everything passed, "账户存在失败活动" when the account had failed
+// activities. Anchor on the stable field tail instead of the label prefix so
+// every current and future label variant under this title keeps parsing.
 const ACCOUNT_END_ZH_RE =
-  /^账户完成[:：]\s*(\S+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*持续秒数=([\d.]+)$/;
+  /^[^|]*?[:：]\s*(\S+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*持续秒数=([\d.]+)$/;
 const ACCOUNT_ERR_RE = /^(\S+@\S+):\s([\s\S]*)$/;
 const ACCOUNT_ERR_ZH_RE = /^(\S+@\S+)\s*\|\s*错误=([\s\S]+)$/;
 const ACCOUNT_SKIP_ZH_RE =
@@ -45,8 +49,11 @@ const RUN_START_ZH_RE =
   /^启动微软奖励脚本\s*\|\s*v([\w.\-]+)\s*\|\s*账户数:\s*(\d+)\s*\|\s*集群数:\s*(\d+)$/;
 const RUN_END_RE =
   /^Completed all accounts\s\|\saccountsProcessed=(\d+)\s\|\spointsGained=(-?\d+)\s\|\spreviousBalance=(\d+)\s\|\scurrentBalance=(\d+)\s\|\sruntimeMinutes=([\d.]+)$/;
+// Same conditional-label change for RUN-END: "全部账户完成" on a clean run,
+// "账户处理结束，存在失败活动" when any account/worker failed (the bot also
+// exits with code 1 in that case). Match on the field tail only.
 const RUN_END_ZH_RE =
-  /^全部账户完成\s*\|\s*处理账户数=(\d+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*运行分钟数=([\d.]+)$/;
+  /^[^|]*?\|\s*处理账户数=(\d+)\s*\|\s*获得积分=(-?\d+)\s*\|\s*原余额=(\d+)\s*\|\s*现余额=(\d+)\s*\|\s*运行分钟数=([\d.]+)$/;
 // src/index.ts's waitBeforeNextAccount() - with accountDelay, accounts start
 // one at a time now rather than together, so this wait can be a large
 // fraction of the run's total time.

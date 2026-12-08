@@ -19,21 +19,24 @@
 - **自动选择语言**：首次访问时匹配浏览器首选语言，之后使用浏览器本地存储记住用户选择。
 - **本地化格式**：数字、日期、时间和相对时间会跟随当前界面语言显示。
 - **保留英文界面**：原有英文页面仍可使用，可随时切换，不影响已有数据。
-- **双项目日志兼容**：同时解析原版 Microsoft Rewards Script `4.3.2` 的英文日志，以及中国本土化项目 `4.3.2.4` 的中文日志。
+- **多版本日志兼容**：同时解析原版 Microsoft Rewards Script `4.3.2` 的英文日志，以及中国本土化项目 `4.3.2.4`、`4.3.6` 的中文日志。
 - **新版统计恢复**：兼容中文 `ACCOUNT-START`、`ACCOUNT-END`、`RUN-START`、`RUN-END` 等事件，使时间线、热力图、积分历史和运行记录能够正常生成数据。
 - **更多中文事件支持**：兼容账户等待、账户跳过、账户错误、流程失败、连续记录保护、集群 Worker 退出和登录批准提示。
+- **失败分支标签兼容**：`4.3.6` 在存在失败活动时会改写 `ACCOUNT-END`、`RUN-END` 的标签文字（`账户存在失败活动`、`账户处理结束，存在失败活动`）。解析改为按字段结构匹配，标签文案变化不再影响积分历史、时间线、热力图和运行记录。
 - **PWA 缓存更新**：语言资源已加入离线缓存，缓存版本升级后可正确加载多语言界面。
 
 ### 日志兼容范围
 
 控制台根据日志标题和消息字段生成账户历史与运行统计。目前同时支持[原版项目](https://github.com/TheNetsky/Microsoft-Rewards-Script)和[中国本土化项目](https://github.com/chiihero/Microsoft-Rewards-Script)的以下两组日志格式：
 
-| 事件 | 4.3.2 英文格式 | 4.3.2.4 中文格式 |
+控制台按日志标题选择规则，中文规则以消息中的字段结构（`获得积分=`、`现余额=`、`处理账户数=` 等）为准，因此 `4.3.6` 改写标签文案后仍然能够解析。
+
+| 事件 | 4.3.2 英文格式 | 4.3.2.4 / 4.3.6 中文格式 |
 | --- | --- | --- |
 | 运行开始 | `Starting Microsoft Rewards Script` | `启动微软奖励脚本` |
 | 账户开始 | `Starting account` | `开始处理账户` |
-| 账户完成 | `Completed account` | `账户完成` |
-| 全部完成 | `Completed all accounts` | `全部账户完成` |
+| 账户完成 | `Completed account` | `账户完成`、`账户存在失败活动`（4.3.6 失败分支） |
+| 全部完成 | `Completed all accounts` | `全部账户完成`、`账户处理结束，存在失败活动`（4.3.6 失败分支） |
 | 账户等待 | `Waiting ... seconds before starting...` | `等待 ... 秒后开始下一个账户` |
 | 账户错误 | `email: error` | `email &#124; 错误=...` |
 | 账户跳过 | `Skipped account` | `跳过账户` |
@@ -138,7 +141,7 @@ Microsoft-Rewards-Script/
    `APP_VERSION` 构建参数写入 `public/version.js`；如需本地指定版本，可执行：
 
    ```bash
-   docker compose build --build-arg APP_VERSION=v1.2.6 rewards-dashboard
+   docker compose build --build-arg APP_VERSION=v1.2.7 rewards-dashboard
    ```
 
    GitHub Release 页面中的 `Source code (zip)` 是 GitHub 自动生成的源码快照，保留开发文件中的
@@ -327,7 +330,7 @@ DASHBOARD_PASSWORD=密码
 [本地时间] [用户] [级别] 平台 [标题] 消息
 ```
 
-解析器根据稳定的事件标题（例如 `ACCOUNT-END`）选择对应规则，再将英文或中文消息转换成相同的内部事件结构：
+解析器根据稳定的事件标题（例如 `ACCOUNT-END`）选择对应规则，再将英文或中文消息转换成相同的内部事件结构。中文规则锚定在字段尾（`获得积分=`、`原余额=`、`现余额=`、`持续秒数=` 等），不匹配标签文字，因此 `4.3.6` 按运行结果切换标签（`账户完成` / `账户存在失败活动`）也不会漏掉数据：
 
 ```js
 {
@@ -340,7 +343,9 @@ DASHBOARD_PASSWORD=密码
 }
 ```
 
-因此 `4.3.2` 英文日志和 `4.3.2.4` 中文日志最终都会写入相同的数据库字段，前端图表无需区分日志语言。
+因此 `4.3.2` 英文日志和 `4.3.2.4`、`4.3.6` 中文日志最终都会写入相同的数据库字段，前端图表无需区分日志语言或标签文案。
+
+`4.3.6` 新增的 `RUN-SKIP`（按 `humanize.skipWhenCompletedToday` 跳过本次运行）和 `CLUSTER-PRIMARY` 目前只作为普通日志显示，不参与统计；被跳过的一次运行会在约 5 分钟后被判定为无活动而过期关闭。
 
 ### 实时积分
 
@@ -474,5 +479,5 @@ rewards-dashboard/
 | ------------ | --------------------------------------------------------------------------------------------------------- |
 | 上游仓库     | [mgrimace/rewards-dashboard](https://github.com/mgrimace/rewards-dashboard)（main 分支）    |
 | 本仓库       | [zhang00963/rewards-dashboard](https://github.com/zhang00963/rewards-dashboard) `main` 分支 |
-| 应用包版本   | `1.2.6`；前端开发环境显示 `Development`，Docker 发布镜像通过 `APP_VERSION` 构建参数写入 `rewards-dashboard/public/version.js` |
+| 应用包版本   | `1.2.7`；前端开发环境显示 `Development`，Docker 发布镜像通过 `APP_VERSION` 构建参数写入 `rewards-dashboard/public/version.js` |
 | 最后同步上游 | 2026-10-01                                                                                                |
