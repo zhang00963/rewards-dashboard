@@ -3,6 +3,11 @@ services:
     #image: ghcr.io/mgrimace/rewards-dashboard:latest
     build:
       context: ./rewards-dashboard
+      # Version stamped into the image footer. Left unset, the Dockerfile falls
+      # back to the "version" field of ./rewards-dashboard/package.json; set it in
+      # .env (or with --build-arg) to stamp something custom instead.
+      args:
+        APP_VERSION: "${APP_VERSION:-}"
     image: rewards-dashboard:china
     container_name: rewards-dashboard
     restart: unless-stopped

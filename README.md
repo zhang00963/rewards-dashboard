@@ -137,17 +137,24 @@ Microsoft-Rewards-Script/
    docker compose build rewards-dashboard
    ```
 
-   本地构建默认显示 `Development`。发布镜像由 GitHub Actions 将 Git 标签通过
-   `APP_VERSION` 构建参数写入 `public/version.js`；如需本地指定版本，可执行：
+   页脚版本按以下顺序确定：
+
+   1. 构建参数 `APP_VERSION`（发布工作流传入 Git 标签）；
+   2. 源码中已写入的版本（发布工作流生成的 `rewards-dashboard-vX.Y.Z.zip` 已把标签写进该文件）；
+   3. `rewards-dashboard/package.json` 的 `version` 字段。
+
+   所以 `docker compose build` 和 `docker compose up -d --build` 不需要额外参数，
+   镜像页脚就是 `package.json` 里的版本。需要自定义显示时，在 `.env` 里设置
+   `APP_VERSION`，或直接传构建参数：
 
    ```bash
-   docker compose build --build-arg APP_VERSION=v1.2.7 rewards-dashboard
+   docker compose build --build-arg APP_VERSION=v1.2.8-test rewards-dashboard
    ```
 
-   GitHub Release 页面中的 `Source code (zip)` 是 GitHub 自动生成的源码快照，保留开发文件中的
-   `Development` 标记。发布工作流会额外上传 `rewards-dashboard-vX.Y.Z.zip`，该压缩包会将
-   `public/version.js` 写入对应的 Git 标签版本。Dockerfile 仅在显式传入 `APP_VERSION` 时覆盖该文件，
-   因此从版本化压缩包无参数重新构建镜像时仍会保留标签版本；部署时请优先下载这个压缩包。
+   仓库里的 `public/version.js` 保存的是 `Development` 占位值，只用于 `node server.js`
+   直接运行源码的场景。GitHub Release 页面自动生成的 `Source code (zip)` 保留该占位值，
+   用它构建会回落到 `package.json` 的版本；部署请优先下载 `rewards-dashboard-vX.Y.Z.zip`，
+   它构建出的镜像保留标签版本。
 
    Release 说明由发布工作流根据当前 Git 标签与上一个标签之间的提交自动生成，直接提交到
    `main` 的变更也会列出；重新运行同一个标签的工作流时，会更新已有 Release 的说明。
@@ -479,5 +486,5 @@ rewards-dashboard/
 | ------------ | --------------------------------------------------------------------------------------------------------- |
 | 上游仓库     | [mgrimace/rewards-dashboard](https://github.com/mgrimace/rewards-dashboard)（main 分支）    |
 | 本仓库       | [zhang00963/rewards-dashboard](https://github.com/zhang00963/rewards-dashboard) `main` 分支 |
-| 应用包版本   | `1.2.7`；前端开发环境显示 `Development`，Docker 发布镜像通过 `APP_VERSION` 构建参数写入 `rewards-dashboard/public/version.js` |
+| 应用包版本   | `1.2.8`；Docker 构建优先使用 `APP_VERSION` 构建参数，其次沿用源码中的版本，最后回落到 `package.json` 的 `version`；`node server.js` 直接运行时显示 `Development` |
 | 最后同步上游 | 2026-10-01                                                                                                |

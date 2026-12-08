@@ -7,8 +7,13 @@ ENV NODE_ENV=production
 # Mount a volume at /data or it's lost when the container is replaced.
 ENV DATA_DIR=/data
 
-# Preserve the version.js bundled with source archives unless the build
-# explicitly supplies a version (the release workflow passes its Git tag).
+# Version shown in the footer, in order of precedence:
+#   1. the APP_VERSION build arg - the release workflow passes its Git tag;
+#   2. a version already baked into public/version.js - the versioned Release
+#      ZIP has its tag written there, and re-building it must not lose it;
+#   3. package.json "version" - plain clones and `docker compose up -d --build`,
+#      so local builds are versioned without any extra flag. The committed
+#      "Development" marker (used by `node server.js`) does not count as baked in.
 ARG APP_VERSION
 
 COPY package.json ./
@@ -18,6 +23,9 @@ COPY public ./public
 
 RUN if [ -n "$APP_VERSION" ]; then \
       printf 'window.APP_VERSION = "%s";\n' "$APP_VERSION" > ./public/version.js; \
+    elif grep -q 'Development' ./public/version.js; then \
+      BAKED_VERSION="$(node -p "require('./package.json').version")" && \
+      printf 'window.APP_VERSION = "%s";\n' "$BAKED_VERSION" > ./public/version.js; \
     fi
 
 RUN mkdir -p /data
