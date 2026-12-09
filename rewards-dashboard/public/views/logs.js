@@ -1,9 +1,17 @@
 import * as U from "../util.js";
 
 const MAX_LINES = 3000;
+// What "Load N" may promise: /logs is clamped by whatever actually holds the
+// lines. Live servers answer from the Control API ring buffer (API_LOG_BUFFER,
+// 2000 unless configured otherwise), while removed or disabled servers answer
+// from this dashboard's own store, which allows up to 5000. Either way nothing
+// beyond what this view renders is worth asking for.
+const DASHBOARD_LOG_CAP = 5000;
+const CONTROL_API_LOG_BUFFER_DEFAULT = 2000;
+let loadLimit = CONTROL_API_LOG_BUFFER_DEFAULT;
 const LEVEL_RANK = { debug: 0, info: 1, warn: 2, error: 3 };
 let rootEl = null;
-let entries = []; // sorted by id
+let entries = []; // chronological, see entryOrder
 let seen = new Set();
 let paused = false;
 let pendingWhilePaused = 0;
@@ -28,8 +36,36 @@ const matches = (e) => {
   return hay.includes(filterText);
 };
 
+const epoch = (value) => {
+  const time = typeof value === "number" ? value : Date.parse(value || "");
+  return Number.isFinite(time) ? time : null;
+};
+
+// A log entry carries two timestamps: `ts` is the bot’s own display text
+// (its shape follows the bot’s locale - "12/9/2026, 7:49:06 PM", "2026年12月9日
+// 07:49:06" - and it is null for the Control API’s own controller lines), while
+// `receivedAt` is the ISO instant the line was captured. Ordering has to compare
+// instants: sorting by display text mixes formats and even mis-orders a single
+// format ("1/5/2027" sorts before "12/9/2026"). Unknown times sort first and
+// fall back to the entry id, which is monotonic per server.
+function entryTime(entry) {
+  return epoch(entry?.receivedAt) ?? epoch(entry?.ts) ?? 0;
+}
+
+function entryOrder(a, b) {
+  const delta = entryTime(a) - entryTime(b);
+  if (delta) return delta;
+  return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+}
+
+// The log line shows the bot’s timestamp when it is readable, and the capture
+// instant whenever it is not (a localized string the browser cannot parse).
+function displayTimestamp(entry) {
+  return epoch(entry.ts) != null ? entry.ts : entry.receivedAt || entry.ts;
+}
+
 function lineHtml(e) {
-  const timestamp = e.ts || e.receivedAt;
+  const timestamp = displayTimestamp(e);
   const time = timestamp ? U.fmtTime(timestamp) : "";
   const tag = e.title || e.level;
   const accountName = e.accountName || e.user || e.email || e.userName || "";
@@ -80,12 +116,12 @@ function addEntry(entry, live) {
   if (!entry || entry.id == null || !entry.serverId || seen.has(entryKey(entry))) return false;
   seen.add(entryKey(entry));
 
-  const timestamp = (e) => String(e.ts || e.receivedAt || "");
-  const inOrder = !entries.length || timestamp(entry) >= timestamp(entries[entries.length - 1]);
+  const last = entries[entries.length - 1];
+  const inOrder = !entries.length || entryOrder(last, entry) <= 0;
   if (inOrder) entries.push(entry);
   else {
     entries.push(entry);
-    entries.sort((a, b) => timestamp(a).localeCompare(timestamp(b)));
+    entries.sort(entryOrder);
   }
 
   if (entries.length > MAX_LINES * 2) {
@@ -128,6 +164,29 @@ function download() {
   URL.revokeObjectURL(url);
 }
 
+function resolveLoadLimit(ctx) {
+  const caps = [];
+  const reported = (status) => {
+    const value = Number(status?.bot?.logBufferSize);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  const aggregate = reported(ctx?.status);
+  for (const server of servers) {
+    if (server.deletedAt || !server.enabled) {
+      caps.push(DASHBOARD_LOG_CAP);
+      continue;
+    }
+    caps.push(reported(ctx?.statusFor?.(server.id)) ?? aggregate ?? CONTROL_API_LOG_BUFFER_DEFAULT);
+  }
+  if (!caps.length) caps.push(aggregate ?? CONTROL_API_LOG_BUFFER_DEFAULT);
+  return Math.min(MAX_LINES, Math.max(...caps));
+}
+
+function updateLoadButton() {
+  const btn = U.$("#logMore", rootEl);
+  if (btn) btn.textContent = `Load ${loadLimit}`;
+}
+
 export default {
   id: "logs",
   label: "Logs",
@@ -162,7 +221,7 @@ export default {
                         <span>Autoscroll</span>
                     </label>
                     <button type="button" id="logPause" class="btn">Pause</button>
-                    <button type="button" id="logMore" class="btn">Load 5000</button>
+                    <button type="button" id="logMore" class="btn">Load ${loadLimit}</button>
                     <button type="button" id="logDownload" class="btn">Download</button>
                     <button type="button" id="logClear" class="btn">Clear</button>
                 </div>
@@ -213,7 +272,7 @@ export default {
     U.$("#logDownload", root).addEventListener("click", download);
     U.$("#logMore", root).addEventListener("click", async () => {
       try {
-        await load(ctx, 5000, true);
+        await load(ctx, null, true);
         renderAll();
         U.toast(
           `Buffer filled to ${entries.length.toLocaleString()} lines.`,
@@ -265,6 +324,9 @@ export default {
 
 async function load(ctx, limit, force) {
   servers = (await ctx.api.connections(true)).connections;
+  loadLimit = resolveLoadLimit(ctx);
+  updateLoadButton();
+  const want = limit == null ? loadLimit : Math.min(limit, loadLimit);
   const select = U.$("#logServer", rootEl);
   if (filterServer !== "all" && !servers.some((server) => server.id === filterServer)) filterServer = "all";
   select.innerHTML = '<option value="all">All servers</option>' + servers.map((server) =>
@@ -272,7 +334,7 @@ async function load(ctx, limit, force) {
   select.value = filterServer;
   const pending = servers.filter((server) => force || !loaded.has(server.id));
   const results = await Promise.allSettled(pending.map((server) =>
-    ctx.api.forServer(server.id, !server.enabled || Boolean(server.deletedAt)).logs(limit)));
+    ctx.api.forServer(server.id, !server.enabled || Boolean(server.deletedAt)).logs(want)));
   const errors = [];
   results.forEach((result, index) => {
     const server = pending[index];

@@ -163,13 +163,13 @@ export const TRANSLATIONS = Object.fromEntries(
 );
 
 const DYNAMIC_WORDS = {
-  es: { justNow: "ahora mismo", ago: "hace", seconds: "s", minutes: "min", hours: "h", days: "días", accounts: "cuentas", points: "puntos", selected: "seleccionadas" },
-  fr: { justNow: "à l’instant", ago: "il y a", seconds: "s", minutes: "min", hours: "h", days: "jours", accounts: "comptes", points: "points", selected: "sélectionnés" },
-  de: { justNow: "gerade eben", ago: "vor", seconds: "Sek.", minutes: "Min.", hours: "Std.", days: "Tagen", accounts: "Konten", points: "Punkte", selected: "ausgewählt" },
-  "pt-BR": { justNow: "agora", ago: "há", seconds: "s", minutes: "min", hours: "h", days: "dias", accounts: "contas", points: "pontos", selected: "selecionadas" },
-  ru: { justNow: "только что", ago: "назад", seconds: "с", minutes: "мин", hours: "ч", days: "дн.", accounts: "учётных записей", points: "баллов", selected: "выбрано" },
-  ja: { justNow: "たった今", ago: "前", seconds: "秒", minutes: "分", hours: "時間", days: "日", accounts: "アカウント", points: "ポイント", selected: "選択" },
-  ko: { justNow: "방금", ago: "전", seconds: "초", minutes: "분", hours: "시간", days: "일", accounts: "개 계정", points: "포인트", selected: "선택됨" },
+  es: { justNow: "ahora mismo", ago: "hace", seconds: "s", minutes: "min", hours: "h", days: "días", accounts: "cuentas", points: "puntos", selected: "seleccionadas", load: "Cargar {n}" },
+  fr: { justNow: "à l’instant", ago: "il y a", seconds: "s", minutes: "min", hours: "h", days: "jours", accounts: "comptes", points: "points", selected: "sélectionnés", load: "Charger {n}" },
+  de: { justNow: "gerade eben", ago: "vor", seconds: "Sek.", minutes: "Min.", hours: "Std.", days: "Tagen", accounts: "Konten", points: "Punkte", selected: "ausgewählt", load: "{n} laden" },
+  "pt-BR": { justNow: "agora", ago: "há", seconds: "s", minutes: "min", hours: "h", days: "dias", accounts: "contas", points: "pontos", selected: "selecionadas", load: "Carregar {n}" },
+  ru: { justNow: "только что", ago: "назад", seconds: "с", minutes: "мин", hours: "ч", days: "дн.", accounts: "учётных записей", points: "баллов", selected: "выбрано", load: "Загрузить {n}" },
+  ja: { justNow: "たった今", ago: "前", seconds: "秒", minutes: "分", hours: "時間", days: "日", accounts: "アカウント", points: "ポイント", selected: "選択", load: "{n} 件読み込み" },
+  ko: { justNow: "방금", ago: "전", seconds: "초", minutes: "분", hours: "시간", days: "일", accounts: "개 계정", points: "포인트", selected: "선택됨", load: "{n}개 불러오기" },
 };
 
 export function translateDynamic(locale, value) {
@@ -193,6 +193,8 @@ export function translateDynamic(locale, value) {
   if (match) return `${match[1]} ${words.points}`;
   match = value.match(/^(\d+)\/(\d+) selected$/);
   if (match) return `${match[1]}/${match[2]} ${words.selected}`;
+  match = value.match(/^Load ([\d,.]+)$/);
+  if (match) return words.load.replace("{n}", match[1]);
   return value;
 }
 

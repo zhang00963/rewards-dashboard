@@ -1,6 +1,6 @@
 {
   "name": "rewards-dashboard",
-  "version": "2.3.0.1",
+  "version": "2.3.0.2",
   "private": true,
   "description": "Dashboard for script",
   "main": "server.js",
